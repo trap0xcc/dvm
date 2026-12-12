@@ -310,6 +310,19 @@ class Allow(Sandbox):
         self.assertEqual(self.network_calls(), ["devvm network allow a.example.com"])
         self.assertIn("not allowed: b.example.com", result.stdout)
 
+    def test_a_host_that_is_already_allowed_is_not_asked_about(self):
+        listing = os.path.join(self.tmp, "listing")
+        with open(listing, "w") as f:
+            f.write("allowlist\n# devvm: base.policy\n  a.example.com\n# /h/vms/x/policy\n  b.example.com\n")
+        result = self.allow("a.example.com\tx\nb.example.com\ty\nc.example.com\tz\n", "y\n", STUB_NETWORK=listing)
+        self.assertEqual(self.network_calls(), ["devvm network allow c.example.com"])
+        self.assertIn("already allowed: a.example.com", result.stdout)
+        self.assertIn("already allowed: b.example.com", result.stdout)
+
+    def test_a_listing_that_fails_asks_about_every_host(self):
+        self.allow("a.example.com\tx\n", "y\n")
+        self.assertEqual(self.network_calls(), ["devvm network allow a.example.com"])
+
     def test_takes_the_file(self):
         self.allow("a.example.com\tx\n", "y\n")
         self.assertFalse(os.path.exists(self.requests))

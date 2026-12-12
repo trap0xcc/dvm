@@ -36,7 +36,8 @@
   dvm allow            the network access the VM asked for: reads its request file over ssh,
                          and for each host asks, then runs devvm network allow HOST. The
                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
-                         host name is skipped, and what is read is removed from the VM
+                         host name is skipped, a host already allowed is not asked about,
+                         and what is read is removed from the VM
   dvm disallow [-a]    the inverse: lists the rules added to the VM itself (its own policy
                          file, what devvm network allow wrote; not a rule devvm's built-in
                          policies also give), asks about each, and for a yes runs
@@ -546,10 +547,28 @@ HOST = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]
 RULE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9.*:-]*$")
 
 
+# What devvm network lists, as (section, rule) pairs: a section is a built-in policy ("devvm: name")
+# or the path of a policy file. Empty when devvm cannot say, so nothing is taken for allowed.
+def network_rules(check=False):
+    result = subprocess.run(["devvm", "network"], text=True, stdout=subprocess.PIPE, stderr=None if check else subprocess.DEVNULL)
+    if result.returncode:
+        if check:
+            sys.exit(result.returncode)
+        return []
+    section, rules = "", []
+    for line in result.stdout.splitlines():
+        if line.startswith("# "):
+            section = line[2:]
+        elif line.startswith("  "):
+            rules.append((section, line[2:]))
+    return rules
+
+
 # Network access the VM asked for. The VM writes "HOST<TAB>reason" lines to a file; this takes
 # the file (a rename, so a request added meanwhile waits for the next time), and runs devvm
 # network allow for each host the person says yes to. The VM is the sandbox, so what it wrote is
 # not trusted: only a host name is passed on, and a reason is shown without control characters.
+# A host the VM can already reach (any policy lists it) is not asked about again.
 def allow():
     path = os.environ.get("DEVVM_ALLOW_FILE") or "/tmp/devvm-allow-requests"
     target = os.environ.get("DEVVM_SSH")
@@ -566,7 +585,8 @@ def allow():
         print("no requests on " + target)
         return
 
-    seen = set()
+    allowed = {rule for _, rule in network_rules()}
+    asked = set()
     for line in taken.stdout.rstrip("\n").split("\n"):
         host, _, reason = line.strip("\t").partition("\t")
         if not host:
@@ -574,9 +594,12 @@ def allow():
         if not HOST.match(host):
             print("skipped, not a host name: " + printable(host, 60), file=sys.stderr)
             continue
-        if host in seen:
+        if host in allowed:
+            print("already allowed: " + host)
             continue
-        seen.add(host)
+        if host in asked:
+            continue
+        asked.add(host)
         reason = printable(reason.strip("\t"), 100)
         answer = ask("allow %s%s? [y/N] " % (host, " (%s)" % reason if reason else ""))
         if answer == "y":
@@ -595,17 +618,12 @@ def disallow(args):
         die("usage: dvm disallow [-a]")
     everything = bool(args)
 
-    listing = run(["devvm", "network"]).stdout
-    section, mine, core = "", [], set()
-    for line in listing.splitlines():
-        if line.startswith("# "):
-            section = line[2:]
-        elif line.startswith("  "):
-            rule = line[2:]
-            if re.match(r"^.*/vms/[^/]*/policy$", section) and section.startswith("/"):
-                mine.append(rule)
-            elif not section.startswith("/"):
-                core.add(rule)
+    mine, core = [], set()
+    for section, rule in network_rules(check=True):
+        if re.match(r"^.*/vms/[^/]*/policy$", section) and section.startswith("/"):
+            mine.append(rule)
+        elif not section.startswith("/"):
+            core.add(rule)
 
     rules = []
     for rule in mine:
