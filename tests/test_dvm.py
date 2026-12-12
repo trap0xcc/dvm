@@ -1,0 +1,390 @@
+import os
+import unittest
+
+from helpers import Sandbox, commit, git
+
+
+class Branches(Sandbox):
+    def setUp(self):
+        super().setUp()
+        git(self.host, "branch", "rebase-target", "master")  # the host's own, as dvm use leaves it
+
+    def test_graph_lists_the_branches_but_not_release_branches(self):
+        self.vm_branch("1.2.x", "20-more", "release: only marks a point")
+        git(self.vm, "checkout", "-q", "--detach", "rebase-target")
+        out = self.dvm("ls").stdout
+        for name in ("10-notes", "20-more", "30-solo"):
+            self.assertIn(name, out)
+        self.assertNotIn("release: only marks a point", out)
+
+    def test_long_list_shows_what_each_is_built_on(self):
+        out = self.dvm("ls", "-l").stdout.splitlines()
+        by_name = {line.split()[0]: line for line in out if line[:1].isdigit()}
+        self.assertIn("notes: add a page", by_name["10-notes"])
+        self.assertIn("(on 10)", by_name["20-more"])
+        self.assertIn("more: add more", by_name["20-more"])
+        self.assertNotIn("(on", by_name["30-solo"])
+
+    def test_long_list_marks_the_branch_used(self):
+        self.dvm("use", "10")
+        out = self.dvm("ls", "-l").stdout
+        self.assertIn("* 10-notes", out)
+
+    def test_show_a_branch_gives_its_commits_and_diff(self):
+        result = self.dvm("show", "20")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("more: add more", result.stdout)
+        self.assertIn("+more: add more", result.stdout)
+        self.assertNotIn("notes: add a page", result.stdout)
+        self.assertIn("(on top of 10-notes: only its own commits below)", result.stdout)
+
+    def test_show_stat_lists_files(self):
+        out = self.dvm("show", "--stat", "20").stdout
+        self.assertIn("more.txt", out)
+        self.assertNotIn("+more: add more", out)
+
+    def test_show_limited_to_a_path(self):
+        out = self.dvm("show", "30", "--", "nothing.txt").stdout
+        self.assertNotIn("+solo: add one thing", out)
+
+    def test_diff_a_branch(self):
+        result = self.dvm("diff", "20")
+        self.assertIn("diff --git", result.stdout)
+        self.assertIn("+more: add more", result.stdout)
+        self.assertIn("(on top of 10-notes: only its own changes)", result.stderr)
+
+    def test_diff_without_a_branch_is_what_is_checked_out(self):
+        self.dvm("use", "10")
+        result = self.dvm("diff", "--stat")
+        self.assertIn("branch: 10-notes (checked out here)", result.stderr)
+        self.assertIn("notes.txt", result.stdout)
+
+
+class Use(Sandbox):
+    def current(self, *args):
+        return git(self.host, *args)
+
+    def test_use_by_number(self):
+        result = self.dvm("use", "10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("branch: 10-notes", result.stderr)
+        self.assertRegex(result.stdout, r"on 10-notes: [0-9a-f]+ notes: add a page")
+        self.assertEqual(self.current("branch", "--show-current"), "rebase-target")
+        self.assertEqual(self.current("config", "dvm.branch"), "10-notes")
+        self.assertEqual(self.current("log", "-1", "--format=%s"), "notes: add a page")
+
+    def test_use_by_part_of_the_name(self):
+        self.dvm("use", "solo")
+        self.assertEqual(self.current("config", "dvm.branch"), "30-solo")
+
+    def test_use_by_whole_name(self):
+        self.dvm("use", "20-more")
+        self.assertEqual(self.current("config", "dvm.branch"), "20-more")
+
+    def test_use_ambiguous(self):
+        result = self.dvm("use", "o")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('"o" matches more than one branch:', result.stderr)
+        self.assertIn("  10-notes", result.stderr)
+
+    def test_use_no_match(self):
+        result = self.dvm("use", "zzz")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('no branch on devvm matches "zzz"', result.stderr)
+
+    def test_use_without_a_branch(self):
+        self.assertEqual(self.dvm("use").returncode, 1)
+
+    def test_use_runs_the_configured_command(self):
+        self.dvm("use", "10", DEVVM_USE_CMD="echo ran > used.txt")
+        self.assertTrue(os.path.exists(os.path.join(self.host, "used.txt")))
+
+    def test_use_runs_nothing_when_not_configured(self):
+        self.dvm("use", "10")
+        self.assertFalse(os.path.exists(os.path.join(self.host, "used.txt")))
+
+    def test_use_rebases_onto_what_has_landed(self):
+        commit(self.host, "landed: something new")
+        result = self.dvm("use", "30")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rebased onto master", result.stdout)
+        git(self.host, "merge-base", "--is-ancestor", "master", "HEAD")
+
+    def test_use_a_branch_that_does_not_rebase_cleanly(self):
+        commit(self.vm, "clash: vm side", "file.txt", "vm\n")  # on a detached head: not a branch
+        git(self.vm, "checkout", "-q", "--detach", "rebase-target")
+        self.vm_branch("40-clash", "master", "clash: change file")
+        with open(os.path.join(self.vm, "file.txt"), "w") as f:
+            f.write("branch side\n")
+        git(self.vm, "commit", "-q", "-am", "clash: edit file")
+        git(self.vm, "checkout", "-q", "--detach", "rebase-target")
+        with open(os.path.join(self.host, "file.txt"), "w") as f:
+            f.write("host side\n")
+        git(self.host, "commit", "-q", "-am", "landed: edit file")
+        result = self.dvm("use", "40")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not rebase cleanly onto master", result.stderr)
+
+    def test_use_asks_before_discarding_changes(self):
+        with open(os.path.join(self.host, "file.txt"), "a") as f:
+            f.write("local edit\n")
+        refused = self.dvm("use", "10", input="n\n")
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(self.current("branch", "--show-current"), "master")
+        accepted = self.dvm("use", "10", input="y\n")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(self.current("branch", "--show-current"), "rebase-target")
+
+    def test_next_takes_the_lowest_number(self):
+        result = self.dvm("next")
+        self.assertIn("branch: 10-notes", result.stderr)
+        self.assertEqual(self.current("config", "dvm.branch"), "10-notes")
+
+    def test_reuse_needs_a_use_first(self):
+        result = self.dvm("reuse")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing checked out with dvm use yet", result.stderr)
+
+    def test_reuse_when_already_the_latest(self):
+        self.dvm("use", "10")
+        result = self.dvm("reuse")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("10-notes here is already the VM's latest", result.stdout)
+
+    def test_reuse_when_the_vm_has_a_newer_copy(self):
+        self.dvm("use", "10")
+        git(self.vm, "checkout", "-q", "10-notes")
+        commit(self.vm, "notes: another change", "notes2.txt")
+        git(self.vm, "checkout", "-q", "--detach", "rebase-target")
+        result = self.dvm("reuse")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("another change", git(self.host, "log", "-1", "--format=%s"))
+
+    def test_reuse_when_the_branch_is_gone(self):
+        self.dvm("use", "30")
+        git(self.vm, "branch", "-D", "30-solo")
+        result = self.dvm("reuse")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("30-solo is no longer on devvm (landed?)", result.stderr)
+
+
+class Land(Sandbox):
+    def test_land_pushes_the_base_and_moves_master(self):
+        self.dvm("use", "10")
+        head = git(self.host, "rev-parse", "HEAD")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = git(self.host, "rev-parse", "HEAD")
+        self.assertEqual(git(self.vm, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.host, "rev-parse", "master"), landed)
+        self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
+        self.assertTrue(head)
+
+    def test_land_only_works_on_the_base(self):
+        self.dvm("use", "10")
+        git(self.host, "checkout", "-q", "master")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("dvm land works on rebase-target", result.stderr)
+
+    def test_land_needs_a_use_first(self):
+        git(self.host, "checkout", "-q", "-b", "rebase-target")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing checked out with dvm use yet", result.stderr)
+
+
+class Shots(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.shots = os.path.join(self.tmp, "shots")
+        os.mkdir(self.shots)
+        self.files = []
+        for i, name in enumerate(["old one.png", "middle.jpg", "new.png"]):  # oldest first
+            path = os.path.join(self.shots, name)
+            open(path, "w").close()
+            os.utime(path, (1000 + i * 100, 1000 + i * 100))
+            self.files.append(path)
+        open(os.path.join(self.shots, "notes.txt"), "w").close()
+
+    def ss(self, *args, **kw):
+        return self.dvm("ss", *args, SHOTS_DIR=self.shots, **kw)
+
+    def test_lists_the_newest_first_and_quits_on_enter(self):
+        result = self.ss(input="\n")
+        lines = result.stdout.splitlines()
+        self.assertRegex(lines[0], r"^\s*1 .*new\.png$")
+        self.assertRegex(lines[2], r"^\s*3 .*old one\.png$")
+        self.assertNotIn("notes.txt", result.stdout)
+        self.assertEqual([c for c in self.calls() if c.startswith("scp")], [])
+
+    def test_send_numbers_and_ranges(self):
+        result = self.ss("1", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["scp -q -- %s %s devvm-auras:/tmp/" % (self.files[2], self.files[0])])
+        self.assertIn("sent to devvm-auras:/tmp/:", result.stdout)
+        self.assertIn("  new.png", result.stdout)
+
+    def test_a_range_is_in_order_and_each_file_once(self):
+        self.ss("2-3", "3")
+        self.assertEqual(self.calls(), ["scp -q -- %s %s devvm-auras:/tmp/" % (self.files[1], self.files[0])])
+
+    def test_destination_can_be_set(self):
+        self.ss("1", SHOTS_DEST="elsewhere:/x/")
+        self.assertTrue(self.calls()[0].endswith(" elsewhere:/x/"))
+
+    def test_the_limit(self):
+        result = self.ss("1-3", SHOTS_MAX="2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("that is 3 files; the limit is 2 (set SHOTS_MAX to raise it)", result.stderr)
+
+    def test_no_such_number(self):
+        result = self.ss("9")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no number 9", result.stderr)
+
+    def test_not_a_number(self):
+        result = self.ss("x")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a number or range: x", result.stderr)
+
+    def test_prompt_sends_a_choice(self):
+        self.ss(input="2\n")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn(self.files[1], self.calls()[0])
+
+    def test_prompt_all(self):
+        self.ss(input="a\n")
+        for path in self.files:
+            self.assertIn(path, self.calls()[0])
+
+    def test_preview_sends_nothing(self):
+        self.ss("p", "2")
+        self.assertEqual(self.wait_for_call("xdg-open"), ["xdg-open %s" % self.files[1]])
+        self.assertEqual([c for c in self.calls() if c.startswith("scp")], [])
+
+    def test_preview_in_one_word(self):
+        self.ss("p3")
+        self.assertEqual(self.wait_for_call("xdg-open"), ["xdg-open %s" % self.files[0]])
+
+    def test_missing_directory(self):
+        result = self.dvm("ss", SHOTS_DIR=os.path.join(self.tmp, "nope"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("(set SHOTS_DIR)", result.stderr)
+
+
+class Allow(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.requests = os.path.join(self.tmp, "requests")
+
+    def allow(self, lines, answers="", **env):
+        with open(self.requests, "w") as f:
+            f.write(lines)
+        return self.dvm("allow", input=answers, DEVVM_SSH="fakevm", DEVVM_ALLOW_FILE=self.requests, **env)
+
+    def network_calls(self):
+        return [c for c in self.calls() if c.startswith("devvm")]
+
+    def test_asks_for_each_host(self):
+        result = self.allow("a.example.com\tfirst\nb.example.com\tsecond\n", "y\nn\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.network_calls(), ["devvm network allow a.example.com"])
+        self.assertIn("not allowed: b.example.com", result.stdout)
+
+    def test_takes_the_file(self):
+        self.allow("a.example.com\tx\n", "y\n")
+        self.assertFalse(os.path.exists(self.requests))
+        self.assertFalse(os.path.exists(self.requests + ".taken"))
+
+    def test_skips_what_is_not_a_host_name(self):
+        result = self.allow("evil.com;rm -rf ~\tx\n-o.example.com\t\nlocalhost\t\nok.example.com\tfine\n", "y\n")
+        self.assertEqual(self.network_calls(), ["devvm network allow ok.example.com"])
+        self.assertIn("skipped, not a host name: evil.com;rm -rf ~", result.stderr)
+        self.assertIn("skipped, not a host name: -o.example.com", result.stderr)
+
+    def test_a_wildcard_and_a_duplicate(self):
+        self.allow("*.example.org\tw\na.example.com\t\na.example.com\tagain\n", "y\ny\ny\n")
+        self.assertEqual(self.network_calls(), ["devvm network allow *.example.org", "devvm network allow a.example.com"])
+
+    def test_control_characters_are_not_shown(self):
+        result = self.allow("a.example.com\t\x1b[31mred\x1b[0m\n", "n\n")
+        self.assertNotIn("\x1b", result.stdout + result.stderr)
+
+    def test_no_file(self):
+        result = self.dvm("allow", DEVVM_SSH="fakevm", DEVVM_ALLOW_FILE=self.requests)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("no requests on fakevm", result.stdout)
+
+    def test_unreachable(self):
+        result = self.allow("a.example.com\tx\n", "y\n", STUB_SSH_FAIL="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot reach fakevm over ssh (set DEVVM_SSH)", result.stderr)
+
+    def test_the_vm_comes_from_the_remote(self):
+        git(self.host, "remote", "set-url", "devvm", "somevm:/srv/repo")
+        with open(self.requests, "w") as f:
+            f.write("a.example.com\tx\n")
+        self.dvm("allow", input="y\n", DEVVM_ALLOW_FILE=self.requests)
+        self.assertEqual(self.calls()[0], "ssh somevm")
+
+
+LISTING = """allowlist
+# devvm: layers/base.policy
+  github.com
+  deb.debian.org
+# /home/u/.local/share/devvm/vms/abc/policy
+  git-scm.com
+  lore.kernel.org
+  deb.debian.org
+  github.com
+  -evil
+  git-scm.com
+# /home/u/extra/team.policy
+  example.org
+# /home/u/.local/share/devvm/vms/abc/run/secrets.policy
+  api.anthropic.com:443
+"""
+
+
+class Disallow(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.listing = os.path.join(self.tmp, "listing")
+        with open(self.listing, "w") as f:
+            f.write(LISTING)
+
+    def disallow(self, *args, input=""):
+        return self.dvm("disallow", *args, input=input, STUB_NETWORK=self.listing)
+
+    def network_calls(self):
+        return [c for c in self.calls() if c.startswith("devvm")]
+
+    def test_asks_about_the_vms_own_rules_only(self):
+        result = self.disallow(input="n\ny\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.network_calls(), ["devvm network rm lore.kernel.org"])
+        self.assertIn("kept: git-scm.com", result.stdout)
+        self.assertNotIn("deb.debian.org", result.stdout)
+        self.assertNotIn("example.org", result.stdout)
+
+    def test_all_without_asking(self):
+        result = self.disallow("-a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.network_calls(), ["devvm network rm git-scm.com", "devvm network rm lore.kernel.org"])
+
+    def test_usage(self):
+        result = self.disallow("-x")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: dvm disallow [-a]", result.stderr)
+
+    def test_nothing_to_remove(self):
+        with open(self.listing, "w") as f:
+            f.write("allowlist\n# devvm: x\n  a.com\n")
+        result = self.disallow("-a")
+        self.assertIn("no rules of your own to remove", result.stdout)
+        self.assertEqual(self.network_calls(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
