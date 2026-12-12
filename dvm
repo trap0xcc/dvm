@@ -1,598 +1,665 @@
-#!/usr/bin/env bash
-# Helpers for working with a dev VM's branches of a repo, run from the host checkout.
-#
-#   dvm ls, list, branches, graph, g
-#                        the branches as a graph (git log --graph --oneline), from master up
-#   dvm ls -l            the list below instead:
-#                        the VM's branches in review order (the number they start with), each
-#                          with its own commits not yet landed; one built on another says so,
-#                          and one the VM has not rebased since the last landing is red; the one
-#                          checked out here is marked with a * (green when it is the VM's latest,
-#                          "(old)" when the VM has changed it since: dvm use it again); the
-#                          release branches (1.1.x) are left out, as they only mark a point
-#   dvm show, s [--stat] [BRANCH] [-- PATH...]
-#                        a branch's commits in full, each with its diff (with --stat, the
-#                          files they change instead); without a branch, what dvm use last
-#                          put here, as it is here (on master)
-#   dvm diff, d [--stat] [BRANCH] [-- PATH...]
-#                        a branch's changes as one diff, as if its commits were squashed
-#                          (with --stat, one summary of the files); without a branch, what
-#                          dvm use last put here, against master
-#   -- PATH...           after either: only those files and directories, as in git
-#   dvm use, u BRANCH    fetch, and make your local rebase-target the VM's BRANCH (switch to
-#                          it and reset it there, discarding local changes after asking if
-#                          there are any), rebase it onto master (so what has landed drops
-#                          out; on a conflict it stops: wait for the VM to rebase it), and
-#                          run DEVVM_USE_CMD, if set
-#   BRANCH               its whole name, its number or any part of it: "dvm use 10",
-#                          "dvm show notes"; it says which branch it picked
-#   dvm next, n          dvm use on the lowest-numbered branch, the next to land
-#   dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
-#                          copy of it (the "(old)" in dvm ls)
-#   dvm land, l          after reviewing, on rebase-target: rebase it onto master
-#                          (re-signing each commit), push it as the VM's rebase-target, and
-#                          move master up to it
-#   dvm ss, shots [ARGS] pick recent screenshots and copy them to the VM (dvm shots -h)
-#   dvm allow            the network access the VM asked for: reads its request file over ssh,
-#                          and for each host asks, then runs devvm network allow HOST. The
-#                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
-#                          host name is skipped, and what is read is removed from the VM
-#   dvm disallow [-a]    the inverse: lists the rules added to the VM itself (its own policy
-#                          file, what devvm network allow wrote; not a rule devvm's built-in
-#                          policies also give), asks about each, and for a yes runs
-#                          devvm network rm RULE (with -a, all of them, without asking)
-#
-# Settings, from the environment:
-#   DEVVM_REMOTE  the VM's git remote          (default devvm)
-#   DEVVM_BASE    the branch merges go into    (default rebase-target)
-#   DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
-#                   .envrc sets it: export DEVVM_USE_CMD='make install'
-#   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
-#   SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
-#   SHOTS_MAX     the most to send in one go   (default 10)
-#   DEVVM_SSH     the VM, as ssh sees it       (default: the host of the DEVVM_REMOTE url)
-#   DEVVM_ALLOW_FILE  the VM's request file    (default /tmp/devvm-allow-requests)
-set -euo pipefail
+#!/usr/bin/env python3
+"""Helpers for working with a dev VM's branches of a repo, run from the host checkout.
 
-remote=${DEVVM_REMOTE:-devvm}
-base=${DEVVM_BASE:-rebase-target}
+  dvm ls, list, branches, graph, g
+                       the branches as a graph (git log --graph --oneline), from master up
+  dvm ls -l            the list below instead:
+                       the VM's branches in review order (the number they start with), each
+                         with its own commits not yet landed; one built on another says so,
+                         and one the VM has not rebased since the last landing is red; the one
+                         checked out here is marked with a * (green when it is the VM's latest,
+                         "(old)" when the VM has changed it since: dvm use it again); the
+                         release branches (1.1.x) are left out, as they only mark a point
+  dvm show, s [--stat] [BRANCH] [-- PATH...]
+                       a branch's commits in full, each with its diff (with --stat, the
+                         files they change instead); without a branch, what dvm use last
+                         put here, as it is here (on master)
+  dvm diff, d [--stat] [BRANCH] [-- PATH...]
+                       a branch's changes as one diff, as if its commits were squashed
+                         (with --stat, one summary of the files); without a branch, what
+                         dvm use last put here, against master
+  -- PATH...           after either: only those files and directories, as in git
+  dvm use, u BRANCH    fetch, and make your local rebase-target the VM's BRANCH (switch to
+                         it and reset it there, discarding local changes after asking if
+                         there are any), rebase it onto master (so what has landed drops
+                         out; on a conflict it stops: wait for the VM to rebase it), and
+                         run DEVVM_USE_CMD, if set
+  BRANCH               its whole name, its number or any part of it: "dvm use 10",
+                         "dvm show notes"; it says which branch it picked
+  dvm next, n          dvm use on the lowest-numbered branch, the next to land
+  dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
+                         copy of it (the "(old)" in dvm ls)
+  dvm land, l          after reviewing, on rebase-target: rebase it onto master
+                         (re-signing each commit), push it as the VM's rebase-target, and
+                         move master up to it
+  dvm ss, shots [ARGS] pick recent screenshots and copy them to the VM (dvm shots -h)
+  dvm allow            the network access the VM asked for: reads its request file over ssh,
+                         and for each host asks, then runs devvm network allow HOST. The
+                         VM adds a line "HOST<TAB>reason" to the file; a line that is not a
+                         host name is skipped, and what is read is removed from the VM
+  dvm disallow [-a]    the inverse: lists the rules added to the VM itself (its own policy
+                         file, what devvm network allow wrote; not a rule devvm's built-in
+                         policies also give), asks about each, and for a yes runs
+                         devvm network rm RULE (with -a, all of them, without asking)
 
-usage() {
-    awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
-}
+Settings, from the environment:
+  DEVVM_REMOTE  the VM's git remote          (default devvm)
+  DEVVM_BASE    the branch merges go into    (default rebase-target)
+  DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
+                  .envrc sets it: export DEVVM_USE_CMD='make install'
+  SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
+  SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
+  SHOTS_MAX     the most to send in one go   (default 10)
+  DEVVM_SSH     the VM, as ssh sees it       (default: the host of the DEVVM_REMOTE url)
+  DEVVM_ALLOW_FILE  the VM's request file    (default /tmp/devvm-allow-requests)
+"""
+
+import getopt
+import os
+import re
+import subprocess
+import sys
+import time
+
+remote = os.environ.get("DEVVM_REMOTE", "devvm")
+base = os.environ.get("DEVVM_BASE", "rebase-target")
+
+
+def die(message, code=1):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd, check=True, capture=True, **kw):
+    """Run a command; a failure ends dvm with its status, as set -e did."""
+    result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE if capture else None, **kw)
+    if check and result.returncode:
+        sys.exit(result.returncode)
+    return result
+
+
+def git(*args, check=True):
+    return run(["git", *args], check=check).stdout.strip()
+
+
+def git_ok(*args):
+    return subprocess.run(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def git_config(key):
+    result = subprocess.run(["git", "config", key], text=True, stdout=subprocess.PIPE)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def tty():
+    return sys.stdout.isatty()
+
+
+def fetch():
+    git("fetch", "-q", "--prune", remote)
+
+
+def page(text):
+    """A pager only when it does not fit the terminal (-F), and the text left on screen after (-X)."""
+    if tty():
+        try:
+            subprocess.run(["less", "-RFX"], input=text, text=True)
+            return
+        except FileNotFoundError:
+            pass
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
+
+
+def ask(prompt):
+    """A line from the person; None at the end of input."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    return line.rstrip("\n") if line else None
+
+
+def printable(text, limit):
+    return "".join(c for c in text[:limit] if c.isprintable())
+
 
 # The VM's branches, by name (so in review order), without the base.
-refs() {
-    local ref
-    while read -r ref; do
-        [ "$ref" = "$remote" ] || [ "$ref" = "$remote/HEAD" ] || [ "$ref" = "$remote/$base" ] || echo "$ref"
-    done < <(git for-each-ref --format='%(refname:short)' "refs/remotes/$remote/")
-}
+def refs():
+    names = git("for-each-ref", "--format=%(refname:short)", "refs/remotes/%s/" % remote).splitlines()
+    return [r for r in names if r not in (remote, remote + "/HEAD", remote + "/" + base)]
+
 
 # A branch as the remote's ref, from its whole name, its number ("10"), or any part of its name
 # ("notes"), as long as only one branch matches; it says which it picked.
-resolve() {
-    local want=$1 found=()
-    local ref name
-
-    while read -r ref; do
-        name=${ref#"$remote"/}
-        if [ "$name" = "$want" ]; then
-            found=("$ref")
+def resolve(want):
+    found = []
+    for ref in refs():
+        name = ref[len(remote) + 1:]
+        if name == want:
+            found = [ref]
             break
-        fi
-        if [[ $want =~ ^[0-9]+$ && $name == "$want"-* ]] || [[ ! $want =~ ^[0-9]+$ && $name == *"$want"* ]]; then
-            found+=("$ref")
-        fi
-    done < <(refs)
+        if (want.isdigit() and name.startswith(want + "-")) or (not want.isdigit() and want in name):
+            found.append(ref)
 
-    if [ "${#found[@]}" -ne 1 ]; then
-        if [ "${#found[@]}" -eq 0 ]; then
-            echo "no branch on $remote matches \"$want\"" >&2
-        else
-            echo "\"$want\" matches more than one branch:" >&2
-            printf '  %s\n' "${found[@]#"$remote"/}" >&2
-        fi
-        exit 1
-    fi
+    if len(found) != 1:
+        if not found:
+            die('no branch on %s matches "%s"' % (remote, want))
+        print('"%s" matches more than one branch:' % want, file=sys.stderr)
+        for ref in found:
+            print("  " + ref[len(remote) + 1:], file=sys.stderr)
+        sys.exit(1)
 
-    echo "branch: ${found[0]#"$remote"/}" >&2
-    echo "${found[0]}"
-}
+    print("branch: " + found[0][len(remote) + 1:], file=sys.stderr)
+    return found[0]
+
 
 # The branches to review: all but the release branches (1.1.x), which only mark a point in them.
-reviewed() {
-    refs | grep -Ev "^$remote/[0-9]+\.[0-9]+\.x\$" || true
-}
+def reviewed():
+    release = re.compile("^%s/[0-9]+\\.[0-9]+\\.x$" % re.escape(remote))
+    return [r for r in refs() if not release.match(r)]
+
 
 # The nearest other branch `ref` is built on, if any.
-under() {
-    local ref=$1 other best= most=0 n
-    while read -r other; do
-        [ "$other" = "$ref" ] && continue
+def under(ref):
+    best, most = "", 0
+    for other in reviewed():
+        if other == ref:
+            continue
         # A branch at the same commit (one just started from it) is not what it is built on:
         # each would be the other's base, and both would list nothing.
-        [ "$(git rev-parse "$other")" = "$(git rev-parse "$ref")" ] && continue
-        if git merge-base --is-ancestor "$other" "$ref"; then
-            n=$(git rev-list --count "$remote/$base..$other")
-            [ "$n" -gt "$most" ] && { best=$other; most=$n; }
-        fi
-    done < <(reviewed)
-    echo "$best"
-}
+        if git("rev-parse", other) == git("rev-parse", ref):
+            continue
+        if git_ok("merge-base", "--is-ancestor", other, ref):
+            n = int(git("rev-list", "--count", "%s/%s..%s" % (remote, base, other)))
+            if n > most:
+                best, most = other, n
+    return best
+
+
+def cherry_added(*args):
+    return any(line.startswith("+") for line in git("cherry", *args).splitlines())
+
 
 # Whether what is checked out here is the VM's latest `ref`: the very commits once the VM has
 # rebased it onto what has landed (a copy with the same changes but other commits, from before a
 # rebase, is old); before that, the same changes (dvm use rebased them onto master here).
-latest() {
-    local ref=$1
-    if git merge-base --is-ancestor master "$ref"; then
-        [ "$(git rev-parse HEAD)" = "$(git rev-parse "$ref")" ]
-        return
-    fi
-    [ -z "$(git cherry "$ref" HEAD master | grep '^+')" ] \
-        && [ -z "$(git cherry HEAD "$ref" "$remote/$base" | grep '^+')" ]
-}
+def latest(ref):
+    if git_ok("merge-base", "--is-ancestor", "master", ref):
+        return git("rev-parse", "HEAD") == git("rev-parse", ref)
+    return not cherry_added(ref, "HEAD", "master") and not cherry_added("HEAD", ref, "%s/%s" % (remote, base))
 
-branches() {
-    git fetch -q --prune "$remote"
+
+def branches():
+    fetch()
 
     # One row per commit: the branch's name on its first row (with the number of the branch it is
     # built on), its other commits on the rows under it.
     # In colour on a terminal: names yellow, what a branch is built on dim, a branch the VM has not
     # rebased since the last landing red. Padded before colouring, so the columns line up.
-    local yellow= dim= red= green= reset=
-    if [ -t 1 ]; then
-        yellow=$'\e[33m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[1;32m' reset=$'\e[0m'
-    fi
+    yellow = dim = red = green = reset = ""
+    if tty():
+        yellow, dim, red, green, reset = "\033[33m", "\033[2m", "\033[31m", "\033[1;32m", "\033[0m"
 
-    local using
-    using=$(git config dvm.branch || true)
+    using = git_config("dvm.branch") or ""
 
     # The name column: as wide as the longest name with its marks ("* ", " (on 12)", " (old)").
-    local width=0 each
-    while read -r each; do
-        each=${each#"$remote"/}
-        [ "${#each}" -gt "$width" ] && width=${#each}
-    done < <(reviewed)
-    width=$((width + 11))
+    width = max([len(r) - len(remote) - 1 for r in reviewed()] + [0]) + 11
 
-    local ref below name label subject padded short color range
-    while read -r ref; do
-        name=${ref#"$remote"/}
-        color=$yellow
-        git merge-base --is-ancestor "$remote/$base" "$ref" || color=$red
+    for ref in reviewed():
+        name = ref[len(remote) + 1:]
+        color = yellow
+        if not git_ok("merge-base", "--is-ancestor", "%s/%s" % (remote, base), ref):
+            color = red
 
-        below=$(under "$ref")
-        short=${below#"$remote"/}
-        label=$name
+        below = under(ref)
+        short = below[len(remote) + 1:]
+        label = name
 
         # What dvm use last put here: the same changes as the VM's branch, or an older copy.
-        local older=
-        if [ "$name" = "$using" ]; then
-            label="* $name"
-            if latest "$ref"; then
-                color=$green
-            else
-                older=1
-            fi
-        fi
-        [ -n "$below" ] && label="$label (on ${short%%-*})"
-        [ -n "$older" ] && label="$label (old)"
+        older = False
+        if name == using:
+            label = "* " + name
+            if latest(ref):
+                color = green
+            else:
+                older = True
+        if below:
+            label += " (on %s)" % short.split("-")[0]
+        if older:
+            label += " (old)"
 
-        while read -r subject; do
-            printf -v padded '%-*s' "$width" "$label"
-            if [ -n "$label" ]; then
-                padded=${padded/$name/$color$name$reset}
-                padded=${padded/(on /$dim(on }
-                [ -n "$below" ] && padded=${padded/)/)$reset}
-                padded=${padded/(old)/$dim(old)$reset}
-            fi
-            printf '%s %s\n' "$padded" "$subject"
-            label=
-        done < <(if [ -n "$below" ]; then
-                     git log --reverse --format=%s "$below..$ref"
-                 else
-                     # Not rebased yet: its commits whose change has not landed (by content).
-                     git log --reverse --cherry-pick --right-only --format=%s "$remote/$base...$ref"
-                 fi)
-    done < <(reviewed)
-}
+        if below:
+            log = git("log", "--reverse", "--format=%s", "%s..%s" % (below, ref))
+        else:
+            # Not rebased yet: its commits whose change has not landed (by content).
+            log = git("log", "--reverse", "--cherry-pick", "--right-only", "--format=%s", "%s/%s...%s" % (remote, base, ref))
+        for subject in log.splitlines():
+            padded = label.ljust(width)
+            if label:
+                padded = padded.replace(name, color + name + reset, 1)
+                padded = padded.replace("(on ", dim + "(on ", 1)
+                if below:
+                    padded = padded.replace(")", ")" + reset, 1)
+                padded = padded.replace("(old)", dim + "(old)" + reset, 1)
+            print("%s %s" % (padded, subject))
+            label = ""
 
 
 # The branches as a graph (git log --graph): every reviewed branch and the VM's base, down to
 # master (the last commit shown, marked o). Names without the remote's prefix.
-graph() {
-    git fetch -q --prune "$remote"
+def graph():
+    fetch()
 
-    local color=never refs=()
-    [ -t 1 ] && color=always
-    mapfile -t refs < <(reviewed)
-
+    color = "always" if tty() else "never"
     # Also where you are (HEAD, and your own rebase-target): the VM's base keeps its remote's
     # name to tell the two apart.
-    git log --graph --boundary --color="$color" --decorate-refs="refs/remotes/$remote/" \
-        --decorate-refs=refs/heads/master --decorate-refs="refs/heads/$base" --decorate-refs=HEAD \
-        --decorate-refs-exclude="refs/remotes/$remote/HEAD" \
-        --format='%C(auto)%h%d %s' "${refs[@]}" "$remote/$base" HEAD "$base" --not master \
-        | sed -E "s#$remote/($base)([^-A-Za-z0-9_.]|\$)#@@\1\2#g; s#$remote/##g; s#@@#$remote/#g" | less -RFX
-}
+    log = git(
+        "log", "--graph", "--boundary", "--color=" + color, "--decorate-refs=refs/remotes/%s/" % remote,
+        "--decorate-refs=refs/heads/master", "--decorate-refs=refs/heads/" + base, "--decorate-refs=HEAD",
+        "--decorate-refs-exclude=refs/remotes/%s/HEAD" % remote, "--format=%C(auto)%h%d %s",
+        *reviewed(), "%s/%s" % (remote, base), "HEAD", base, "--not", "master")
+    keep = re.compile("%s/(%s)([^-A-Za-z0-9_.]|$)" % (re.escape(remote), re.escape(base)))
+    lines = []
+    for line in log.splitlines():
+        line = keep.sub(r"@@\1\2", line)
+        line = line.replace(remote + "/", "").replace("@@", remote + "/")
+        lines.append(line)
+    page("\n".join(lines) + "\n")
 
-# The options show and diff share, into the caller's detail, branch and paths: --stat, a branch,
-# and after -- the files or directories to keep to.
-options() {
-    while [ "$#" -gt 0 ]; do
-        case $1 in
-            --stat) detail=--stat ;;
-            --) shift; paths=("$@"); return ;;
-            *) branch=$1 ;;
-        esac
-        shift
-    done
-}
 
-show() {
+# The options show and diff share: --stat, a branch, and after -- the files or directories to keep
+# to.
+def options(args):
+    detail, branch, paths = "--patch", "", []
+    args = list(args)
+    while args:
+        arg = args.pop(0)
+        if arg == "--stat":
+            detail = "--stat"
+        elif arg == "--":
+            paths = args
+            break
+        else:
+            branch = arg
+    return detail, branch, paths
+
+
+def checked_out_here():
+    print("branch: %s (checked out here)" % (git_config("dvm.branch") or "HEAD"), file=sys.stderr)
+
+
+def show(args):
     # --stat (anywhere): the files each commit changes, not its diff; after --, the paths.
-    local detail=--patch branch= paths=()
-    options "$@"
+    detail, branch, paths = options(args)
 
-    git fetch -q --prune "$remote"
+    fetch()
+    color = "always" if tty() else "never"
+    log = ["log", "--color=" + color, detail, "--format=%n%C(yellow)%h%Creset %s%n%n%b"]
 
-    local ref below
-
-    if [ -n "$branch" ]; then
-        ref=$(resolve "$branch")
-    else
+    if not branch:
         # What dvm use last put here, as it is here: what HEAD adds to master.
-        echo "branch: $(git config dvm.branch || echo HEAD) (checked out here)" >&2
-
-        if [ "$(git rev-list --count master..HEAD)" = 0 ]; then
-            echo "nothing here on top of master" >&2
+        checked_out_here()
+        if git("rev-list", "--count", "master..HEAD") == "0":
+            print("nothing here on top of master", file=sys.stderr)
             return
-        fi
-
-        local color=never
-        [ -t 1 ] && color=always
-        git log --color="$color" "$detail" --format='%n%C(yellow)%h%Creset %s%n%n%b' master..HEAD -- "${paths[@]}" | less -RFX
+        page(run(["git", *log, "master..HEAD", "--", *paths]).stdout)
         return
-    fi
 
-    below=$(under "$ref")
-    [ -n "$below" ] && echo "(on top of ${below#"$remote"/}: only its own commits below)"
-    # A pager only when it does not fit the terminal (-F), and the text left on the screen after (-X).
-    local color=never
-    [ -t 1 ] && color=always
-    git log --color="$color" "$detail" --format='%n%C(yellow)%h%Creset %s%n%n%b' "${below:-$remote/$base}..$ref" -- "${paths[@]}" | less -RFX
-}
+    ref = resolve(branch)
+    below = under(ref)
+    if below:
+        print("(on top of %s: only its own commits below)" % below[len(remote) + 1:])
+    page(run(["git", *log, "%s..%s" % (below or "%s/%s" % (remote, base), ref), "--", *paths]).stdout)
+
 
 # A branch's own commits as one change: what they add to where it starts (master for what is
 # checked out here, else the branch it is built on, or the VM's base), with three dots, so
 # what that start gained since does not show reversed.
-diff_branch() {
-    local detail=--patch branch= paths=()
-    options "$@"
+def diff_branch(args):
+    detail, branch, paths = options(args)
 
-    git fetch -q --prune "$remote"
+    fetch()
 
-    local from to
+    if branch:
+        to = resolve(branch)
+        start = under(to)
+        if start:
+            print("(on top of %s: only its own changes)" % start[len(remote) + 1:], file=sys.stderr)
+        start = start or "%s/%s" % (remote, base)
+    else:
+        checked_out_here()
+        start, to = "master", "HEAD"
 
-    if [ -n "$branch" ]; then
-        to=$(resolve "$branch")
-        from=$(under "$to")
-        [ -n "$from" ] && echo "(on top of ${from#"$remote"/}: only its own changes)" >&2
-        from=${from:-$remote/$base}
-    else
-        echo "branch: $(git config dvm.branch || echo HEAD) (checked out here)" >&2
-        from=master to=HEAD
-    fi
+    color = "always" if tty() else "never"
+    page(run(["git", "diff", "--color=" + color, detail, "%s...%s" % (start, to), "--", *paths]).stdout)
 
-    local color=never
-    [ -t 1 ] && color=always
-    git diff --color="$color" "$detail" "$from...$to" -- "${paths[@]}" | less -RFX
-}
 
-use() {
-    local branch=${1:?usage: dvm use BRANCH}
+def use(args):
+    if not args:
+        die("usage: dvm use BRANCH")
 
-    git fetch -q --prune "$remote"
+    fetch()
 
-    local ref
-    ref=$(resolve "$branch")
-    branch=${ref#"$remote"/}
+    ref = resolve(args[0])
+    branch = ref[len(remote) + 1:]
 
     # A reset throws away local changes: say which, and ask first.
-    if [ -n "$(git status --porcelain)" ]; then
-        git status --short
-        read -r -p "discard these changes and switch to $branch? [y/N] " answer
-        [ "$answer" = y ] || exit 1
-    fi
+    status = git("status", "--porcelain")
+    if status:
+        print(git("status", "--short"))
+        if ask("discard these changes and switch to %s? [y/N] " % branch) != "y":
+            sys.exit(1)
 
     # Your local rebase-target becomes the branch (made if missing, reset if not): what is
     # reviewed and landed is always on it. master is never moved here.
-    git checkout -q -B "$base" "$remote/$branch"
+    git("checkout", "-q", "-B", base, ref)
 
     # On top of what has landed (the VM may not have rebased it yet): what has landed drops out.
-    if ! git merge-base --is-ancestor master HEAD; then
-        if ! git rebase -q master >/dev/null 2>&1; then
-            git rebase --abort
-            git checkout -q -B "$base" "$remote/$branch"
-            echo "$branch does not rebase cleanly onto master: wait for the VM to rebase it" >&2
-            exit 1
-        fi
-        echo "rebased onto master"
-    fi
+    if not git_ok("merge-base", "--is-ancestor", "master", "HEAD"):
+        if not git_ok("rebase", "-q", "master"):
+            git("rebase", "--abort")
+            git("checkout", "-q", "-B", base, ref)
+            die("%s does not rebase cleanly onto master: wait for the VM to rebase it" % branch)
+        print("rebased onto master")
 
-    git config dvm.branch "$branch"
-    git log -1 --format="on $branch: %h %s"
-    [ -z "${DEVVM_USE_CMD:-}" ] || bash -c "$DEVVM_USE_CMD"
-}
+    git("config", "dvm.branch", branch)
+    print(git("log", "-1", "--format=on %s: %%h %%s" % branch))
+    command = os.environ.get("DEVVM_USE_CMD")
+    if command:
+        sys.stdout.flush()
+        result = subprocess.run(command, shell=True)
+        if result.returncode:
+            sys.exit(result.returncode)
+
 
 # dvm use on the lowest-numbered branch: the next to review and land.
-next() {
-    git fetch -q --prune "$remote"
+def next_branch():
+    fetch()
 
-    local ref
-    ref=$(reviewed | sed "s|^$remote/||" | grep -E '^[0-9]+-' | sort -n | head -1)
-    [ -n "$ref" ] || { echo "no numbered branch on $remote" >&2; exit 1; }
+    numbered = []
+    for ref in reviewed():
+        match = re.match(r"^(\d+)-", ref[len(remote) + 1:])
+        if match:
+            numbered.append((int(match.group(1)), ref[len(remote) + 1:]))
+    if not numbered:
+        die("no numbered branch on " + remote)
 
-    use "$ref"
-}
+    use([min(numbered)[1]])
 
-reuse() {
-    local branch
-    branch=$(git config dvm.branch) || { echo "nothing checked out with dvm use yet" >&2; exit 1; }
 
-    git fetch -q --prune "$remote"
-    git rev-parse -q --verify "$remote/$branch" >/dev/null || { echo "$branch is no longer on $remote (landed?)" >&2; exit 1; }
+def reuse():
+    branch = git_config("dvm.branch")
+    if not branch:
+        die("nothing checked out with dvm use yet")
+
+    fetch()
+    if not git_ok("rev-parse", "-q", "--verify", "%s/%s" % (remote, branch)):
+        die("%s is no longer on %s (landed?)" % (branch, remote))
 
     # The same changes here as on the VM: nothing to do.
-    if latest "$remote/$branch"; then
-        echo "$branch here is already the VM's latest"
+    if latest("%s/%s" % (remote, branch)):
+        print("%s here is already the VM's latest" % branch)
         return
-    fi
 
-    use "$branch"
-}
+    use([branch])
 
-land() {
+
+def land():
     # On rebase-target, where dvm use put the branch.
-    local on
-    on=$(git branch --show-current)
-    if [ "$on" != "$base" ]; then
-        echo "dvm land works on $base, where dvm use puts a branch, not on ${on:-a detached HEAD}" >&2
-        exit 1
-    fi
-    git config dvm.branch >/dev/null || { echo "nothing checked out with dvm use yet" >&2; exit 1; }
-    git rebase -f master
-    git push "$remote" HEAD:"$base"
-    git push . HEAD:master
-}
+    on = git("branch", "--show-current")
+    if on != base:
+        die("dvm land works on %s, where dvm use puts a branch, not on %s" % (base, on or "a detached HEAD"))
+    if git_config("dvm.branch") is None:
+        die("nothing checked out with dvm use yet")
+    run(["git", "rebase", "-f", "master"], capture=False)
+    run(["git", "push", remote, "HEAD:" + base], capture=False)
+    run(["git", "push", ".", "HEAD:master"], capture=False)
 
-shots() {
-    local dir=${SHOTS_DIR:-$HOME/Pictures/screenshots}
-    local dest=${SHOTS_DEST:-devvm-auras:/tmp/}
-    local max=${SHOTS_MAX:-10}
-    local count=12 preview= flag OPTIND=1
 
-    while getopts 'n:p:h' flag; do
-        case $flag in
-            n) count=$OPTARG ;;
-            p) preview=$OPTARG ;;
-            *) cat <<'EOF'
-dvm shots              list the newest screenshots, then ask which to send
+SHOTS_HELP = """dvm shots              list the newest screenshots, then ask which to send
 dvm shots 1 3-5        send numbers 1, 3, 4 and 5 without asking (1 is the newest)
 dvm shots -n 30        list 30 instead of 12
 dvm shots p 2, p2      open number 2 in the image viewer, send nothing (or -p 2)
 
 At the prompt: numbers and ranges send ("1 3-5"), "p 2" or "p2" previews, "a" sends all listed, Enter
 quits.
-EOF
-               return 0 ;;
-        esac
-    done
-    shift $((OPTIND - 1))
+"""
 
-    [ -d "$dir" ] || { echo "no such directory: $dir (set SHOTS_DIR)" >&2; exit 1; }
+
+def shots(args):
+    directory = os.environ.get("SHOTS_DIR") or os.path.join(os.path.expanduser("~"), "Pictures", "screenshots")
+    dest = os.environ.get("SHOTS_DEST") or "devvm-auras:/tmp/"
+    limit = int(os.environ.get("SHOTS_MAX") or 10)
+    count, preview = 12, ""
+
+    try:
+        flags, args = getopt.getopt(args, "n:p:h")
+    except getopt.GetoptError:
+        flags, args = [("-h", "")], []
+    for flag, value in flags:
+        if flag == "-n":
+            if not value.isdigit():
+                die("-n takes a number: dvm ss -n 30")
+            count = int(value)
+        elif flag == "-p":
+            preview = value
+        else:
+            sys.stdout.write(SHOTS_HELP)
+            return
+
+    if not os.path.isdir(directory):
+        die("no such directory: %s (set SHOTS_DIR)" % directory)
 
     # Newest first; names with spaces are fine.
-    local files=()
-    mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) \
-        -printf '%T@\t%p\n' | sort -rn | head -n "$count" | cut -f2-)
-    [ "${#files[@]}" -gt 0 ] || { echo "no screenshots in $dir" >&2; exit 1; }
+    paths = [os.path.join(directory, n) for n in sorted(os.listdir(directory))]
+    paths = [p for p in paths if os.path.isfile(p) and p.lower().endswith((".png", ".jpg", ".jpeg"))]
+    paths.sort(key=os.path.getmtime, reverse=True)
+    files = paths[:count]
+    if not files:
+        die("no screenshots in " + directory)
 
-    local chosen=()
+    def listing():
+        for i, path in enumerate(files):
+            when = time.strftime("%a %H:%M:%S", time.localtime(os.path.getmtime(path)))
+            size = subprocess.run(["du", "-h", path], text=True, stdout=subprocess.PIPE).stdout.split("\t")[0]
+            print("%3d  %s  %6s  %s" % (i + 1, when, size, os.path.basename(path)))
 
-    show() {
-        local i
-        for i in "${!files[@]}"; do
-            printf '%3d  %s  %6s  %s\n' "$((i + 1))" "$(date -r "${files[$i]}" '+%a %H:%M:%S')" \
-                "$(du -h "${files[$i]}" | cut -f1)" "$(basename "${files[$i]}")"
-        done
-    }
-
-    view() {
-        local n=$1
-        if [[ ! $n =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#files[@]}" ]; then
-            echo "no number $n" >&2
-            return 1
-        fi
-        xdg-open "${files[$((n - 1))]}" >/dev/null 2>&1 &
-    }
+    def view(n):
+        if not n.isdigit() or int(n) < 1 or int(n) > len(files):
+            print("no number " + n, file=sys.stderr)
+            return False
+        subprocess.Popen(["xdg-open", files[int(n) - 1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
 
     # "1 3-5" -> the files with those numbers, in the order given, each once.
-    pick() {
-        local word a b n
-        chosen=()
-        local -A seen=()
-        for word in "$@"; do
-            if [[ $word =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
-            elif [[ $word =~ ^[0-9]+$ ]]; then
-                a=$word b=$word
-            else
-                echo "not a number or range: $word" >&2
-                return 1
-            fi
-            [ "$a" -le "$b" ] || { n=$a; a=$b; b=$n; }
-            for ((n = a; n <= b; n++)); do
-                if [ "$n" -lt 1 ] || [ "$n" -gt "${#files[@]}" ]; then
-                    echo "no number $n" >&2
-                    return 1
-                fi
-                [ -n "${seen[$n]:-}" ] || chosen+=("${files[$((n - 1))]}")
-                seen[$n]=1
-            done
-        done
-    }
+    def pick(words):
+        chosen, seen = [], set()
+        for word in words:
+            match = re.match(r"^([0-9]+)-([0-9]+)$", word)
+            if match:
+                a, b = int(match.group(1)), int(match.group(2))
+            elif word.isascii() and word.isdigit():
+                a = b = int(word)
+            else:
+                print("not a number or range: " + word, file=sys.stderr)
+                return None
+            if a > b:
+                a, b = b, a
+            for n in range(a, b + 1):
+                if n < 1 or n > len(files):
+                    print("no number %d" % n, file=sys.stderr)
+                    return None
+                if n not in seen:
+                    chosen.append(files[n - 1])
+                seen.add(n)
+        return chosen
 
-    send() {
-        if [ "${#chosen[@]}" -eq 0 ]; then
-            echo 'nothing chosen' >&2
-            return 1
-        fi
-        if [ "${#chosen[@]}" -gt "$max" ]; then
-            echo "that is ${#chosen[@]} files; the limit is $max (set SHOTS_MAX to raise it)" >&2
-            return 1
-        fi
-        scp -q -- "${chosen[@]}" "$dest"
-        printf 'sent to %s:\n' "$dest"
-        printf '  %s\n' "${chosen[@]##*/}"
-    }
+    def send(chosen):
+        if not chosen:
+            print("nothing chosen", file=sys.stderr)
+            return False
+        if len(chosen) > limit:
+            print("that is %d files; the limit is %d (set SHOTS_MAX to raise it)" % (len(chosen), limit), file=sys.stderr)
+            return False
+        run(["scp", "-q", "--", *chosen, dest], capture=False)
+        print("sent to %s:" % dest)
+        for path in chosen:
+            print("  " + os.path.basename(path))
+        return True
 
     # "p 2" or "p2": a preview, as -p 2.
-    if [[ ${1:-} =~ ^p([0-9]*)$ ]]; then
-        preview=${BASH_REMATCH[1]:-${2:-}}
-        [ -n "$preview" ] || { echo "p takes a number: dvm ss p 2" >&2; return 1; }
-    fi
+    if args and re.match(r"^p[0-9]*$", args[0]):
+        preview = args[0][1:] or (args[1] if len(args) > 1 else "")
+        if not preview:
+            die("p takes a number: dvm ss p 2")
 
-    if [ -n "$preview" ]; then
-        view "$preview"
+    if preview:
+        sys.exit(0 if view(preview) else 1)
+
+    if args:
+        chosen = pick(args)
+        if chosen is None or not send(chosen):
+            sys.exit(1)
         return
-    fi
 
-    if [ "$#" -gt 0 ]; then
-        pick "$@"
-        send
-        return
-    fi
+    listing()
+    while True:
+        line = ask("send (e.g. 1 3-5), p N to preview, a for all, Enter to quit: ")
+        words = (line or "").split()
+        if line is None or not words:
+            return
+        if words[0] == "p":
+            view(words[1] if len(words) > 1 else "")
+        elif re.match(r"^p[0-9]", words[0]):
+            view(words[0][1:])
+        else:
+            chosen = pick(["1-%d" % len(files)] if words[0] == "a" else words)
+            if chosen is not None and send(chosen):
+                return
 
-    show
-    local answer
-    while true; do
-        read -r -p 'send (e.g. 1 3-5), p N to preview, a for all, Enter to quit: ' -a answer || return 0
-        case ${answer[0]:-} in
-            '') return 0 ;;
-            p) view "${answer[1]:-}" || true ;;
-            p[0-9]*) view "${answer[0]#p}" || true ;;
-            a) pick "1-${#files[@]}" && send && return 0 ;;
-            *) pick "${answer[@]}" && send && return 0 ;;
-        esac
-    done
-}
+
+HOST = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+RULE = re.compile(r"^[A-Za-z0-9*][A-Za-z0-9.*:-]*$")
+
 
 # Network access the VM asked for. The VM writes "HOST<TAB>reason" lines to a file; this takes
 # the file (a rename, so a request added meanwhile waits for the next time), and runs devvm
 # network allow for each host the person says yes to. The VM is the sandbox, so what it wrote is
 # not trusted: only a host name is passed on, and a reason is shown without control characters.
-allow() {
-    local file=${DEVVM_ALLOW_FILE:-/tmp/devvm-allow-requests}
-    local target=${DEVVM_SSH:-}
-    local host_re='^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
-    local taken rc=0 host reason answer
-    local -A seen=()
+def allow():
+    path = os.environ.get("DEVVM_ALLOW_FILE") or "/tmp/devvm-allow-requests"
+    target = os.environ.get("DEVVM_SSH")
+    if not target:
+        url = run(["git", "remote", "get-url", remote]).stdout.strip()
+        target = url.split(":", 1)[0]
 
-    if [ -z "$target" ]; then
-        target=$(git remote get-url "$remote") || exit 1
-        target=${target%%:*}
-    fi
+    taken = subprocess.run(
+        ["ssh", target, "mv -f '%s' '%s.taken' && cat '%s.taken' && rm -f '%s.taken'" % (path, path, path, path)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if taken.returncode == 255:
+        die("cannot reach %s over ssh (set DEVVM_SSH)" % target)
+    if taken.returncode or not taken.stdout.strip():
+        print("no requests on " + target)
+        return
 
-    taken=$(ssh "$target" "mv -f '$file' '$file.taken' && cat '$file.taken' && rm -f '$file.taken'" 2>/dev/null) || rc=$?
-    [ "$rc" -ne 255 ] || { echo "cannot reach $target over ssh (set DEVVM_SSH)" >&2; exit 1; }
-    [ "$rc" -eq 0 ] && [ -n "$taken" ] || { echo "no requests on $target"; return 0; }
-
-    exec 3<&0
-    while IFS=$'\t' read -r host reason; do
-        [ -n "$host" ] || continue
-        if ! [[ $host =~ $host_re ]]; then
-            echo "skipped, not a host name: $(printf '%.60s' "$host" | tr -cd '[:print:]')" >&2
+    seen = set()
+    for line in taken.stdout.rstrip("\n").split("\n"):
+        host, _, reason = line.strip("\t").partition("\t")
+        if not host:
             continue
-        fi
-        [ -z "${seen[$host]:-}" ] || continue
-        seen[$host]=1
-        reason=$(printf '%.100s' "$reason" | tr -cd '[:print:]')
-        read -r -u 3 -p "allow $host${reason:+ ($reason)}? [y/N] " answer || answer=
-        if [ "$answer" = y ]; then
-            devvm network allow "$host" || echo "devvm network allow $host failed" >&2
-        else
-            echo "not allowed: $host"
-        fi
-    done <<<"$taken"
-}
+        if not HOST.match(host):
+            print("skipped, not a host name: " + printable(host, 60), file=sys.stderr)
+            continue
+        if host in seen:
+            continue
+        seen.add(host)
+        reason = printable(reason.strip("\t"), 100)
+        answer = ask("allow %s%s? [y/N] " % (host, " (%s)" % reason if reason else ""))
+        if answer == "y":
+            if subprocess.run(["devvm", "network", "allow", host]).returncode:
+                print("devvm network allow %s failed" % host, file=sys.stderr)
+        else:
+            print("not allowed: " + host)
+
 
 # The rules added to this VM, each one removed when the person says yes. devvm network lists the
 # allowlist policy by policy: a built-in one under "# devvm: name", a file under its path. Only
 # the VM's own policy file (.../vms/ID/policy, where devvm network allow writes) is offered, and
 # not a rule a built-in policy lists as well: that one stays allowed whatever the file says.
-disallow() {
-    local all=
-    case ${1:-} in
-        '') ;;
-        -a) all=1 ;;
-        *) echo "usage: dvm disallow [-a]" >&2; exit 1 ;;
-    esac
-    local rule_re='^[A-Za-z0-9*][A-Za-z0-9.*:-]*$'
-    local out line section= rule answer
-    local -a rules=() mine=()
-    local -A core=() seen=()
+def disallow(args):
+    if args not in ([], ["-a"]):
+        die("usage: dvm disallow [-a]")
+    everything = bool(args)
 
-    out=$(devvm network) || exit 1
-    while IFS= read -r line; do
-        case $line in
-            '# '*) section=${line#'# '} ;;
-            '  '*)
-                rule=${line#'  '}
-                case $section in
-                    */vms/*/policy) mine+=("$rule") ;;
-                    /*) ;;
-                    *) core[$rule]=1 ;;
-                esac ;;
-        esac
-    done <<<"$out"
+    listing = run(["devvm", "network"]).stdout
+    section, mine, core = "", [], set()
+    for line in listing.splitlines():
+        if line.startswith("# "):
+            section = line[2:]
+        elif line.startswith("  "):
+            rule = line[2:]
+            if re.match(r"^.*/vms/[^/]*/policy$", section) and section.startswith("/"):
+                mine.append(rule)
+            elif not section.startswith("/"):
+                core.add(rule)
 
-    for rule in "${mine[@]}"; do
-        [[ $rule =~ $rule_re ]] && [ -z "${seen[$rule]:-}${core[$rule]:-}" ] || continue
-        seen[$rule]=1
-        rules+=("$rule")
-    done
+    rules = []
+    for rule in mine:
+        if RULE.match(rule) and rule not in core and rule not in rules:
+            rules.append(rule)
 
-    [ "${#rules[@]}" -gt 0 ] || { echo "no rules of your own to remove"; return 0; }
+    if not rules:
+        print("no rules of your own to remove")
+        return
 
-    for rule in "${rules[@]}"; do
-        if [ -n "$all" ]; then
-            answer=y
-        else
-            read -r -p "remove $rule? [y/N] " answer || answer=
-        fi
-        if [ "$answer" = y ]; then
-            devvm network rm "$rule" || echo "devvm network rm $rule failed" >&2
-        else
-            echo "kept: $rule"
-        fi
-    done
-}
+    for rule in rules:
+        answer = "y" if everything else ask("remove %s? [y/N] " % rule)
+        if answer == "y":
+            if subprocess.run(["devvm", "network", "rm", rule]).returncode:
+                print("devvm network rm %s failed" % rule, file=sys.stderr)
+        else:
+            print("kept: " + rule)
 
-case ${1:-} in
-    branches | ls | list)
-        if [ "${2:-}" = -l ]; then branches; else graph; fi ;;
-    graph | g) graph ;;
-    show | s) shift; show "$@" ;;
-    diff | d) shift; diff_branch "$@" ;;
-    use | u) shift; use "$@" ;;
-    land | l) land ;;
-    reuse | r) reuse ;;
-    next | n) next ;;
-    shots | ss) shift; shots "$@" ;;
-    allow) allow ;;
-    disallow) shift; disallow "$@" ;;
-    *) usage ;;
-esac
+
+def main(argv):
+    command, args = (argv[0] if argv else ""), argv[1:]
+    if command in ("branches", "ls", "list"):
+        branches() if args[:1] == ["-l"] else graph()
+    elif command in ("graph", "g"):
+        graph()
+    elif command in ("show", "s"):
+        show(args)
+    elif command in ("diff", "d"):
+        diff_branch(args)
+    elif command in ("use", "u"):
+        use(args)
+    elif command in ("land", "l"):
+        land()
+    elif command in ("reuse", "r"):
+        reuse()
+    elif command in ("next", "n"):
+        next_branch()
+    elif command in ("shots", "ss"):
+        shots(args)
+    elif command == "allow":
+        allow()
+    elif command == "disallow":
+        disallow(args)
+    else:
+        sys.stdout.write(__doc__.lstrip("\n"))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+        sys.stdout.flush()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except FileNotFoundError as error:
+        die("%s: not found" % (error.filename or error))
+    except BrokenPipeError:
+        sys.exit(0)

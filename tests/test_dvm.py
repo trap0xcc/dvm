@@ -1,7 +1,25 @@
 import os
+import sys
 import unittest
 
 from helpers import Sandbox, commit, git
+
+
+class Usage(Sandbox):
+    def test_no_command_prints_the_usage(self):
+        result = self.dvm()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("dvm ls, list, branches, graph, g", result.stdout)
+        self.assertIn("Settings, from the environment:", result.stdout)
+        self.assertEqual(result.stdout, self.dvm("nonsense").stdout)
+
+    def test_a_missing_tool_is_named(self):
+        only_python = os.path.join(self.tmp, "only-python")
+        os.mkdir(only_python)
+        os.symlink(sys.executable, os.path.join(only_python, "python3"))
+        result = self.dvm("allow", DEVVM_SSH="fakevm", PATH=only_python)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not found", result.stderr)
 
 
 class Branches(Sandbox):
