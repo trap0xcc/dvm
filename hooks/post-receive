@@ -1,0 +1,133 @@
+#!/bin/sh
+# When a push moves rebase-target (dvm land), rebase every branch onto it and delete the ones it
+# now holds, so the branches are ready for the next review without waiting for anyone. Installed
+# in the auras repository the pushes go to with `git config core.hooksPath <this checkout>/hooks`
+# (the path is absolute: the hook lives here, outside the repository it serves). Plain git: the
+# tools container has no git, and these commits are made under the repository's own identity.
+#
+# Only the tips are rebased, each with --update-refs, so a branch built on another (49 on 48)
+# moves with it. Commits that have landed drop out (git sees the same change upstream). A rebase
+# that conflicts is aborted and left for a person; a branch checked out in a working copy is
+# left alone (git would refuse it anyway), except in a clean worktree under .claude/worktrees
+# (where the VM's work happens): there it is rebased in place, and once landed the worktree is
+# removed with the branch. Nothing here runs the tests.
+#
+# It works in a worktree of its own under the git directory, never in the working copy. What it
+# did goes to the pusher (as "remote:" lines) and to auto-rebase.log in the git directory.
+
+base=rebase-target
+moved=
+
+while read -r _ _ ref; do
+    [ "$ref" = "refs/heads/$base" ] && moved=1
+done
+
+[ -n "$moved" ] || exit 0
+
+unset GIT_DIR GIT_WORK_TREE
+dir=$(git rev-parse --absolute-git-dir) || exit 0
+top=$(dirname "$dir")
+log="$dir/auto-rebase.log"
+tmp="$dir/auto-rebase"
+
+say() {
+    echo "auto-rebase: $*"
+    echo "$(date '+%F %T') $*" >>"$log"
+}
+
+say "$base moved to $(git -C "$top" rev-parse --short "$base")"
+
+git -C "$top" worktree remove --force "$tmp" 2>/dev/null
+git -C "$top" worktree prune
+git -C "$top" worktree add -q --detach "$tmp" "$base" || { say "no worktree, nothing done"; exit 0; }
+
+# Branches checked out in a working copy (git refuses to move those), and of those, each one in a
+# clean worktree under .claude/worktrees with no rebase under way, by where it is ("path branch").
+busy=$(git -C "$top" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')
+own=$(git -C "$top" worktree list --porcelain | awk '/^worktree /{w=substr($0,10)} /^branch refs\/heads\//{print w, substr($0,19)}' \
+    | while read -r w b; do
+        case $w in "$top/.claude/worktrees/"*) ;; *) continue ;; esac
+        [ -z "$(git -C "$w" status --porcelain 2>/dev/null)" ] || continue
+        [ -d "$(git -C "$w" rev-parse --git-path rebase-merge)" ] && continue
+        [ -d "$(git -C "$w" rev-parse --git-path rebase-apply)" ] && continue
+        echo "$w $b"
+    done)
+
+# The clean worktree branch `b` is checked out in, if any.
+where() {
+    echo "$own" | awk -v b="$1" '$2 == b { print $1 }'
+}
+
+branches=$(git -C "$top" for-each-ref --format='%(refname:short)' refs/heads | grep -vx "$base")
+
+# How far each branch was ahead before, to tell a landed branch from a new empty one.
+ahead() {
+    git -C "$top" rev-list --count "$base..$1"
+}
+
+for b in $branches; do
+    eval "before_$(echo "$b" | tr -c 'A-Za-z0-9\n' _)=$(ahead "$b")"
+done
+
+for b in $branches; do
+    wt=$(where "$b")
+    if [ -z "$wt" ] && echo "$busy" | grep -qx "$b"; then
+        say "$b: checked out, left alone"
+        continue
+    fi
+
+    # A branch another one is built on moves with that one (--update-refs).
+    tip=1
+    for other in $branches; do
+        if [ "$other" != "$b" ] && git -C "$top" merge-base --is-ancestor "$b" "$other" \
+            && ! git -C "$top" merge-base --is-ancestor "$other" "$b"; then
+            tip=
+        fi
+    done
+    [ -n "$tip" ] || continue
+
+    git -C "$top" merge-base --is-ancestor "$base" "$b" && continue
+
+    # In its own clean worktree: rebased there (git will not check it out twice).
+    run=${wt:-$tmp}
+    if [ -n "$wt" ]; then
+        set -- rebase -q --update-refs "$base"
+    else
+        set -- rebase -q --update-refs "$base" "$b"
+    fi
+
+    if git -C "$run" -c advice.skippedCherryPicks=false "$@" >/dev/null 2>&1; then
+        say "$b: rebased${wt:+ in its worktree}"
+    else
+        git -C "$run" rebase --abort 2>/dev/null
+        say "$b: conflicts, left for a person"
+    fi
+
+    [ -n "$wt" ] || git -C "$tmp" checkout -q --detach "$base"
+done
+
+# A branch that had commits, every one of them now in the base by its change (git cherry: no +),
+# has landed. Counted by change, not by commit: a landing re-signs the commits, and a landed branch
+# in the middle of a stack is no tip, so nothing above moved it.
+for b in $branches; do
+    wt=$(where "$b")
+    [ -z "$wt" ] && echo "$busy" | grep -qx "$b" && continue
+    git -C "$top" rev-parse -q --verify "refs/heads/$b" >/dev/null || continue
+    eval "before=\$before_$(echo "$b" | tr -c 'A-Za-z0-9\n' _)"
+
+    if [ "${before:-0}" -gt 0 ] && ! git -C "$top" cherry "$base" "$b" | grep -q '^+'; then
+        if [ -n "$wt" ]; then
+            git -C "$top" worktree remove "$wt" || continue
+        fi
+        git -C "$top" branch -q -D "$b" && say "$b: landed, deleted${wt:+ with its worktree}"
+    fi
+done
+
+git -C "$top" worktree remove --force "$tmp"
+
+# The working copy, when it sits detached and clean (as on the VM), follows the base, so what a
+# landing changed is there for the next piece of work.
+if [ -z "$(git -C "$top" symbolic-ref -q HEAD)" ] && [ -z "$(git -C "$top" status --porcelain)" ]; then
+    git -C "$top" checkout -q --detach "$base" && say "working copy moved to $base"
+fi
+exit 0
