@@ -33,6 +33,10 @@
 #                          (re-signing each commit), push it as the VM's rebase-target, and
 #                          move master up to it
 #   dvm ss, shots [ARGS] pick recent screenshots and copy them to the VM (dvm shots -h)
+#   dvm allow            the network access the VM asked for: reads its request file over ssh,
+#                          and for each host asks, then runs devvm network allow HOST. The
+#                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
+#                          host name is skipped, and what is read is removed from the VM
 #
 # Settings, from the environment:
 #   DEVVM_REMOTE  the VM's git remote          (default devvm)
@@ -42,6 +46,8 @@
 #   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
 #   SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
 #   SHOTS_MAX     the most to send in one go   (default 10)
+#   DEVVM_SSH     the VM, as ssh sees it       (default: the host of the DEVVM_REMOTE url)
+#   DEVVM_ALLOW_FILE  the VM's request file    (default /tmp/devvm-allow-requests)
 set -euo pipefail
 
 remote=${DEVVM_REMOTE:-devvm}
@@ -480,6 +486,45 @@ EOF
     done
 }
 
+# Network access the VM asked for. The VM writes "HOST<TAB>reason" lines to a file; this takes
+# the file (a rename, so a request added meanwhile waits for the next time), and runs devvm
+# network allow for each host the person says yes to. The VM is the sandbox, so what it wrote is
+# not trusted: only a host name is passed on, and a reason is shown without control characters.
+allow() {
+    local file=${DEVVM_ALLOW_FILE:-/tmp/devvm-allow-requests}
+    local target=${DEVVM_SSH:-}
+    local host_re='^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+    local taken rc=0 host reason answer
+    local -A seen=()
+
+    if [ -z "$target" ]; then
+        target=$(git remote get-url "$remote") || exit 1
+        target=${target%%:*}
+    fi
+
+    taken=$(ssh "$target" "mv -f '$file' '$file.taken' && cat '$file.taken' && rm -f '$file.taken'" 2>/dev/null) || rc=$?
+    [ "$rc" -ne 255 ] || { echo "cannot reach $target over ssh (set DEVVM_SSH)" >&2; exit 1; }
+    [ "$rc" -eq 0 ] && [ -n "$taken" ] || { echo "no requests on $target"; return 0; }
+
+    exec 3<&0
+    while IFS=$'\t' read -r host reason; do
+        [ -n "$host" ] || continue
+        if ! [[ $host =~ $host_re ]]; then
+            echo "skipped, not a host name: $(printf '%.60s' "$host" | tr -cd '[:print:]')" >&2
+            continue
+        fi
+        [ -z "${seen[$host]:-}" ] || continue
+        seen[$host]=1
+        reason=$(printf '%.100s' "$reason" | tr -cd '[:print:]')
+        read -r -u 3 -p "allow $host${reason:+ ($reason)}? [y/N] " answer || answer=
+        if [ "$answer" = y ]; then
+            devvm network allow "$host" || echo "devvm network allow $host failed" >&2
+        else
+            echo "not allowed: $host"
+        fi
+    done <<<"$taken"
+}
+
 case ${1:-} in
     branches | ls | list)
         if [ "${2:-}" = -l ]; then branches; else graph; fi ;;
@@ -491,5 +536,6 @@ case ${1:-} in
     reuse | r) reuse ;;
     next | n) next ;;
     shots | ss) shift; shots "$@" ;;
+    allow) allow ;;
     *) usage ;;
 esac
