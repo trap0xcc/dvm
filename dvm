@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Helpers for working with the dev VM's branches of the auras repo, run from the host checkout.
+# Helpers for working with a dev VM's branches of a repo, run from the host checkout.
 #
 #   dvm ls, list, branches, graph, g
 #                        the branches as a graph (git log --graph --oneline), from master up
@@ -23,7 +23,7 @@
 #                          it and reset it there, discarding local changes after asking if
 #                          there are any), rebase it onto master (so what has landed drops
 #                          out; on a conflict it stops: wait for the VM to rebase it), and
-#                          make install RESET_CONFIG=1
+#                          run DEVVM_USE_CMD, if set
 #   BRANCH               its whole name, its number or any part of it: "dvm use 10",
 #                          "dvm show notes"; it says which branch it picked
 #   dvm next, n          dvm use on the lowest-numbered branch, the next to land
@@ -37,6 +37,8 @@
 # Settings, from the environment:
 #   DEVVM_REMOTE  the VM's git remote          (default devvm)
 #   DEVVM_BASE    the branch merges go into    (default rebase-target)
+#   DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
+#                   .envrc sets it: export DEVVM_USE_CMD='make install'
 #   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
 #   SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
 #   SHOTS_MAX     the most to send in one go   (default 10)
@@ -312,7 +314,7 @@ use() {
 
     git config dvm.branch "$branch"
     git log -1 --format="on $branch: %h %s"
-    make install RESET_CONFIG=1
+    [ -z "${DEVVM_USE_CMD:-}" ] || bash -c "$DEVVM_USE_CMD"
 }
 
 # dvm use on the lowest-numbered branch: the next to review and land.
