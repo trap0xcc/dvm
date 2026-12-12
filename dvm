@@ -1,0 +1,493 @@
+#!/usr/bin/env bash
+# Helpers for working with the dev VM's branches of the auras repo, run from the host checkout.
+#
+#   dvm ls, list, branches, graph, g
+#                        the branches as a graph (git log --graph --oneline), from master up
+#   dvm ls -l            the list below instead:
+#                        the VM's branches in review order (the number they start with), each
+#                          with its own commits not yet landed; one built on another says so,
+#                          and one the VM has not rebased since the last landing is red; the one
+#                          checked out here is marked with a * (green when it is the VM's latest,
+#                          "(old)" when the VM has changed it since: dvm use it again); the
+#                          release branches (1.1.x) are left out, as they only mark a point
+#   dvm show, s [--stat] [BRANCH] [-- PATH...]
+#                        a branch's commits in full, each with its diff (with --stat, the
+#                          files they change instead); without a branch, what dvm use last
+#                          put here, as it is here (on master)
+#   dvm diff, d [--stat] [BRANCH] [-- PATH...]
+#                        a branch's changes as one diff, as if its commits were squashed
+#                          (with --stat, one summary of the files); without a branch, what
+#                          dvm use last put here, against master
+#   -- PATH...           after either: only those files and directories, as in git
+#   dvm use, u BRANCH    fetch, and make your local rebase-target the VM's BRANCH (switch to
+#                          it and reset it there, discarding local changes after asking if
+#                          there are any), rebase it onto master (so what has landed drops
+#                          out; on a conflict it stops: wait for the VM to rebase it), and
+#                          make install RESET_CONFIG=1
+#   BRANCH               its whole name, its number or any part of it: "dvm use 10",
+#                          "dvm show notes"; it says which branch it picked
+#   dvm next, n          dvm use on the lowest-numbered branch, the next to land
+#   dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
+#                          copy of it (the "(old)" in dvm ls)
+#   dvm land, l          after reviewing, on rebase-target: rebase it onto master
+#                          (re-signing each commit), push it as the VM's rebase-target, and
+#                          move master up to it
+#   dvm ss, shots [ARGS] pick recent screenshots and copy them to the VM (dvm shots -h)
+#
+# Settings, from the environment:
+#   DEVVM_REMOTE  the VM's git remote          (default devvm)
+#   DEVVM_BASE    the branch merges go into    (default rebase-target)
+#   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
+#   SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
+#   SHOTS_MAX     the most to send in one go   (default 10)
+set -euo pipefail
+
+remote=${DEVVM_REMOTE:-devvm}
+base=${DEVVM_BASE:-rebase-target}
+
+usage() {
+    awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+# The VM's branches, by name (so in review order), without the base.
+refs() {
+    local ref
+    while read -r ref; do
+        [ "$ref" = "$remote" ] || [ "$ref" = "$remote/HEAD" ] || [ "$ref" = "$remote/$base" ] || echo "$ref"
+    done < <(git for-each-ref --format='%(refname:short)' "refs/remotes/$remote/")
+}
+
+# A branch as the remote's ref, from its whole name, its number ("10"), or any part of its name
+# ("notes"), as long as only one branch matches; it says which it picked.
+resolve() {
+    local want=$1 found=()
+    local ref name
+
+    while read -r ref; do
+        name=${ref#"$remote"/}
+        if [ "$name" = "$want" ]; then
+            found=("$ref")
+            break
+        fi
+        if [[ $want =~ ^[0-9]+$ && $name == "$want"-* ]] || [[ ! $want =~ ^[0-9]+$ && $name == *"$want"* ]]; then
+            found+=("$ref")
+        fi
+    done < <(refs)
+
+    if [ "${#found[@]}" -ne 1 ]; then
+        if [ "${#found[@]}" -eq 0 ]; then
+            echo "no branch on $remote matches \"$want\"" >&2
+        else
+            echo "\"$want\" matches more than one branch:" >&2
+            printf '  %s\n' "${found[@]#"$remote"/}" >&2
+        fi
+        exit 1
+    fi
+
+    echo "branch: ${found[0]#"$remote"/}" >&2
+    echo "${found[0]}"
+}
+
+# The branches to review: all but the release branches (1.1.x), which only mark a point in them.
+reviewed() {
+    refs | grep -Ev "^$remote/[0-9]+\.[0-9]+\.x\$" || true
+}
+
+# The nearest other branch `ref` is built on, if any.
+under() {
+    local ref=$1 other best= most=0 n
+    while read -r other; do
+        [ "$other" = "$ref" ] && continue
+        # A branch at the same commit (one just started from it) is not what it is built on:
+        # each would be the other's base, and both would list nothing.
+        [ "$(git rev-parse "$other")" = "$(git rev-parse "$ref")" ] && continue
+        if git merge-base --is-ancestor "$other" "$ref"; then
+            n=$(git rev-list --count "$remote/$base..$other")
+            [ "$n" -gt "$most" ] && { best=$other; most=$n; }
+        fi
+    done < <(reviewed)
+    echo "$best"
+}
+
+# Whether what is checked out here is the VM's latest `ref`: the very commits once the VM has
+# rebased it onto what has landed (a copy with the same changes but other commits, from before a
+# rebase, is old); before that, the same changes (dvm use rebased them onto master here).
+latest() {
+    local ref=$1
+    if git merge-base --is-ancestor master "$ref"; then
+        [ "$(git rev-parse HEAD)" = "$(git rev-parse "$ref")" ]
+        return
+    fi
+    [ -z "$(git cherry "$ref" HEAD master | grep '^+')" ] \
+        && [ -z "$(git cherry HEAD "$ref" "$remote/$base" | grep '^+')" ]
+}
+
+branches() {
+    git fetch -q --prune "$remote"
+
+    # One row per commit: the branch's name on its first row (with the number of the branch it is
+    # built on), its other commits on the rows under it.
+    # In colour on a terminal: names yellow, what a branch is built on dim, a branch the VM has not
+    # rebased since the last landing red. Padded before colouring, so the columns line up.
+    local yellow= dim= red= green= reset=
+    if [ -t 1 ]; then
+        yellow=$'\e[33m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[1;32m' reset=$'\e[0m'
+    fi
+
+    local using
+    using=$(git config dvm.branch || true)
+
+    # The name column: as wide as the longest name with its marks ("* ", " (on 12)", " (old)").
+    local width=0 each
+    while read -r each; do
+        each=${each#"$remote"/}
+        [ "${#each}" -gt "$width" ] && width=${#each}
+    done < <(reviewed)
+    width=$((width + 11))
+
+    local ref below name label subject padded short color range
+    while read -r ref; do
+        name=${ref#"$remote"/}
+        color=$yellow
+        git merge-base --is-ancestor "$remote/$base" "$ref" || color=$red
+
+        below=$(under "$ref")
+        short=${below#"$remote"/}
+        label=$name
+
+        # What dvm use last put here: the same changes as the VM's branch, or an older copy.
+        local older=
+        if [ "$name" = "$using" ]; then
+            label="* $name"
+            if latest "$ref"; then
+                color=$green
+            else
+                older=1
+            fi
+        fi
+        [ -n "$below" ] && label="$label (on ${short%%-*})"
+        [ -n "$older" ] && label="$label (old)"
+
+        while read -r subject; do
+            printf -v padded '%-*s' "$width" "$label"
+            if [ -n "$label" ]; then
+                padded=${padded/$name/$color$name$reset}
+                padded=${padded/(on /$dim(on }
+                [ -n "$below" ] && padded=${padded/)/)$reset}
+                padded=${padded/(old)/$dim(old)$reset}
+            fi
+            printf '%s %s\n' "$padded" "$subject"
+            label=
+        done < <(if [ -n "$below" ]; then
+                     git log --reverse --format=%s "$below..$ref"
+                 else
+                     # Not rebased yet: its commits whose change has not landed (by content).
+                     git log --reverse --cherry-pick --right-only --format=%s "$remote/$base...$ref"
+                 fi)
+    done < <(reviewed)
+}
+
+
+# The branches as a graph (git log --graph): every reviewed branch and the VM's base, down to
+# master (the last commit shown, marked o). Names without the remote's prefix.
+graph() {
+    git fetch -q --prune "$remote"
+
+    local color=never refs=()
+    [ -t 1 ] && color=always
+    mapfile -t refs < <(reviewed)
+
+    # Also where you are (HEAD, and your own rebase-target): the VM's base keeps its remote's
+    # name to tell the two apart.
+    git log --graph --boundary --color="$color" --decorate-refs="refs/remotes/$remote/" \
+        --decorate-refs=refs/heads/master --decorate-refs="refs/heads/$base" --decorate-refs=HEAD \
+        --decorate-refs-exclude="refs/remotes/$remote/HEAD" \
+        --format='%C(auto)%h%d %s' "${refs[@]}" "$remote/$base" HEAD "$base" --not master \
+        | sed -E "s#$remote/($base)([^-A-Za-z0-9_.]|\$)#@@\1\2#g; s#$remote/##g; s#@@#$remote/#g" | less -RFX
+}
+
+# The options show and diff share, into the caller's detail, branch and paths: --stat, a branch,
+# and after -- the files or directories to keep to.
+options() {
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --stat) detail=--stat ;;
+            --) shift; paths=("$@"); return ;;
+            *) branch=$1 ;;
+        esac
+        shift
+    done
+}
+
+show() {
+    # --stat (anywhere): the files each commit changes, not its diff; after --, the paths.
+    local detail=--patch branch= paths=()
+    options "$@"
+
+    git fetch -q --prune "$remote"
+
+    local ref below
+
+    if [ -n "$branch" ]; then
+        ref=$(resolve "$branch")
+    else
+        # What dvm use last put here, as it is here: what HEAD adds to master.
+        echo "branch: $(git config dvm.branch || echo HEAD) (checked out here)" >&2
+
+        if [ "$(git rev-list --count master..HEAD)" = 0 ]; then
+            echo "nothing here on top of master" >&2
+            return
+        fi
+
+        local color=never
+        [ -t 1 ] && color=always
+        git log --color="$color" "$detail" --format='%n%C(yellow)%h%Creset %s%n%n%b' master..HEAD -- "${paths[@]}" | less -RFX
+        return
+    fi
+
+    below=$(under "$ref")
+    [ -n "$below" ] && echo "(on top of ${below#"$remote"/}: only its own commits below)"
+    # A pager only when it does not fit the terminal (-F), and the text left on the screen after (-X).
+    local color=never
+    [ -t 1 ] && color=always
+    git log --color="$color" "$detail" --format='%n%C(yellow)%h%Creset %s%n%n%b' "${below:-$remote/$base}..$ref" -- "${paths[@]}" | less -RFX
+}
+
+# A branch's own commits as one change: what they add to where it starts (master for what is
+# checked out here, else the branch it is built on, or the VM's base), with three dots, so
+# what that start gained since does not show reversed.
+diff_branch() {
+    local detail=--patch branch= paths=()
+    options "$@"
+
+    git fetch -q --prune "$remote"
+
+    local from to
+
+    if [ -n "$branch" ]; then
+        to=$(resolve "$branch")
+        from=$(under "$to")
+        [ -n "$from" ] && echo "(on top of ${from#"$remote"/}: only its own changes)" >&2
+        from=${from:-$remote/$base}
+    else
+        echo "branch: $(git config dvm.branch || echo HEAD) (checked out here)" >&2
+        from=master to=HEAD
+    fi
+
+    local color=never
+    [ -t 1 ] && color=always
+    git diff --color="$color" "$detail" "$from...$to" -- "${paths[@]}" | less -RFX
+}
+
+use() {
+    local branch=${1:?usage: dvm use BRANCH}
+
+    git fetch -q --prune "$remote"
+
+    local ref
+    ref=$(resolve "$branch")
+    branch=${ref#"$remote"/}
+
+    # A reset throws away local changes: say which, and ask first.
+    if [ -n "$(git status --porcelain)" ]; then
+        git status --short
+        read -r -p "discard these changes and switch to $branch? [y/N] " answer
+        [ "$answer" = y ] || exit 1
+    fi
+
+    # Your local rebase-target becomes the branch (made if missing, reset if not): what is
+    # reviewed and landed is always on it. master is never moved here.
+    git checkout -q -B "$base" "$remote/$branch"
+
+    # On top of what has landed (the VM may not have rebased it yet): what has landed drops out.
+    if ! git merge-base --is-ancestor master HEAD; then
+        if ! git rebase -q master >/dev/null 2>&1; then
+            git rebase --abort
+            git checkout -q -B "$base" "$remote/$branch"
+            echo "$branch does not rebase cleanly onto master: wait for the VM to rebase it" >&2
+            exit 1
+        fi
+        echo "rebased onto master"
+    fi
+
+    git config dvm.branch "$branch"
+    git log -1 --format="on $branch: %h %s"
+    make install RESET_CONFIG=1
+}
+
+# dvm use on the lowest-numbered branch: the next to review and land.
+next() {
+    git fetch -q --prune "$remote"
+
+    local ref
+    ref=$(reviewed | sed "s|^$remote/||" | grep -E '^[0-9]+-' | sort -n | head -1)
+    [ -n "$ref" ] || { echo "no numbered branch on $remote" >&2; exit 1; }
+
+    use "$ref"
+}
+
+reuse() {
+    local branch
+    branch=$(git config dvm.branch) || { echo "nothing checked out with dvm use yet" >&2; exit 1; }
+
+    git fetch -q --prune "$remote"
+    git rev-parse -q --verify "$remote/$branch" >/dev/null || { echo "$branch is no longer on $remote (landed?)" >&2; exit 1; }
+
+    # The same changes here as on the VM: nothing to do.
+    if latest "$remote/$branch"; then
+        echo "$branch here is already the VM's latest"
+        return
+    fi
+
+    use "$branch"
+}
+
+land() {
+    # On rebase-target, where dvm use put the branch.
+    local on
+    on=$(git branch --show-current)
+    if [ "$on" != "$base" ]; then
+        echo "dvm land works on $base, where dvm use puts a branch, not on ${on:-a detached HEAD}" >&2
+        exit 1
+    fi
+    git config dvm.branch >/dev/null || { echo "nothing checked out with dvm use yet" >&2; exit 1; }
+    git rebase -f master
+    git push "$remote" HEAD:"$base"
+    git push . HEAD:master
+}
+
+shots() {
+    local dir=${SHOTS_DIR:-$HOME/Pictures/screenshots}
+    local dest=${SHOTS_DEST:-devvm-auras:/tmp/}
+    local max=${SHOTS_MAX:-10}
+    local count=12 preview= flag OPTIND=1
+
+    while getopts 'n:p:h' flag; do
+        case $flag in
+            n) count=$OPTARG ;;
+            p) preview=$OPTARG ;;
+            *) cat <<'EOF'
+dvm shots              list the newest screenshots, then ask which to send
+dvm shots 1 3-5        send numbers 1, 3, 4 and 5 without asking (1 is the newest)
+dvm shots -n 30        list 30 instead of 12
+dvm shots p 2, p2      open number 2 in the image viewer, send nothing (or -p 2)
+
+At the prompt: numbers and ranges send ("1 3-5"), "p 2" or "p2" previews, "a" sends all listed, Enter
+quits.
+EOF
+               return 0 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+
+    [ -d "$dir" ] || { echo "no such directory: $dir (set SHOTS_DIR)" >&2; exit 1; }
+
+    # Newest first; names with spaces are fine.
+    local files=()
+    mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) \
+        -printf '%T@\t%p\n' | sort -rn | head -n "$count" | cut -f2-)
+    [ "${#files[@]}" -gt 0 ] || { echo "no screenshots in $dir" >&2; exit 1; }
+
+    local chosen=()
+
+    show() {
+        local i
+        for i in "${!files[@]}"; do
+            printf '%3d  %s  %6s  %s\n' "$((i + 1))" "$(date -r "${files[$i]}" '+%a %H:%M:%S')" \
+                "$(du -h "${files[$i]}" | cut -f1)" "$(basename "${files[$i]}")"
+        done
+    }
+
+    view() {
+        local n=$1
+        if [[ ! $n =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#files[@]}" ]; then
+            echo "no number $n" >&2
+            return 1
+        fi
+        xdg-open "${files[$((n - 1))]}" >/dev/null 2>&1 &
+    }
+
+    # "1 3-5" -> the files with those numbers, in the order given, each once.
+    pick() {
+        local word a b n
+        chosen=()
+        local -A seen=()
+        for word in "$@"; do
+            if [[ $word =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+            elif [[ $word =~ ^[0-9]+$ ]]; then
+                a=$word b=$word
+            else
+                echo "not a number or range: $word" >&2
+                return 1
+            fi
+            [ "$a" -le "$b" ] || { n=$a; a=$b; b=$n; }
+            for ((n = a; n <= b; n++)); do
+                if [ "$n" -lt 1 ] || [ "$n" -gt "${#files[@]}" ]; then
+                    echo "no number $n" >&2
+                    return 1
+                fi
+                [ -n "${seen[$n]:-}" ] || chosen+=("${files[$((n - 1))]}")
+                seen[$n]=1
+            done
+        done
+    }
+
+    send() {
+        if [ "${#chosen[@]}" -eq 0 ]; then
+            echo 'nothing chosen' >&2
+            return 1
+        fi
+        if [ "${#chosen[@]}" -gt "$max" ]; then
+            echo "that is ${#chosen[@]} files; the limit is $max (set SHOTS_MAX to raise it)" >&2
+            return 1
+        fi
+        scp -q -- "${chosen[@]}" "$dest"
+        printf 'sent to %s:\n' "$dest"
+        printf '  %s\n' "${chosen[@]##*/}"
+    }
+
+    # "p 2" or "p2": a preview, as -p 2.
+    if [[ ${1:-} =~ ^p([0-9]*)$ ]]; then
+        preview=${BASH_REMATCH[1]:-${2:-}}
+        [ -n "$preview" ] || { echo "p takes a number: dvm ss p 2" >&2; return 1; }
+    fi
+
+    if [ -n "$preview" ]; then
+        view "$preview"
+        return
+    fi
+
+    if [ "$#" -gt 0 ]; then
+        pick "$@"
+        send
+        return
+    fi
+
+    show
+    local answer
+    while true; do
+        read -r -p 'send (e.g. 1 3-5), p N to preview, a for all, Enter to quit: ' -a answer || return 0
+        case ${answer[0]:-} in
+            '') return 0 ;;
+            p) view "${answer[1]:-}" || true ;;
+            p[0-9]*) view "${answer[0]#p}" || true ;;
+            a) pick "1-${#files[@]}" && send && return 0 ;;
+            *) pick "${answer[@]}" && send && return 0 ;;
+        esac
+    done
+}
+
+case ${1:-} in
+    branches | ls | list)
+        if [ "${2:-}" = -l ]; then branches; else graph; fi ;;
+    graph | g) graph ;;
+    show | s) shift; show "$@" ;;
+    diff | d) shift; diff_branch "$@" ;;
+    use | u) shift; use "$@" ;;
+    land | l) land ;;
+    reuse | r) reuse ;;
+    next | n) next ;;
+    shots | ss) shift; shots "$@" ;;
+    *) usage ;;
+esac
