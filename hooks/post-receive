@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env python3
 # When a push moves rebase-target (dvm land), rebase every branch onto it and delete the ones it
 # now holds, so the branches are ready for the next review without waiting for anyone. Installed
 # in the auras repository the pushes go to with `git config core.hooksPath <this checkout>/hooks`
@@ -15,119 +15,142 @@
 # It works in a worktree of its own under the git directory, never in the working copy. What it
 # did goes to the pusher (as "remote:" lines) and to auto-rebase.log in the git directory.
 
-base=rebase-target
-moved=
+import os
+import subprocess
+import sys
+import time
 
-while read -r _ _ ref; do
-    [ "$ref" = "refs/heads/$base" ] && moved=1
-done
+BASE = "rebase-target"
 
-[ -n "$moved" ] || exit 0
+# Git runs a hook with GIT_DIR set: the commands below find the repository from where they are.
+ENV = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
 
-unset GIT_DIR GIT_WORK_TREE
-dir=$(git rev-parse --absolute-git-dir) || exit 0
-top=$(dirname "$dir")
-log="$dir/auto-rebase.log"
-tmp="$dir/auto-rebase"
 
-say() {
-    echo "auto-rebase: $*"
-    echo "$(date '+%F %T') $*" >>"$log"
-}
+def git(*args, cwd=None):
+    """The output of a git command, or None when it fails."""
+    result = subprocess.run(["git", *args], cwd=cwd, env=ENV, text=True, capture_output=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
-say "$base moved to $(git -C "$top" rev-parse --short "$base")"
 
-git -C "$top" worktree remove --force "$tmp" 2>/dev/null
-git -C "$top" worktree prune
-git -C "$top" worktree add -q --detach "$tmp" "$base" || { say "no worktree, nothing done"; exit 0; }
+def main():
+    moved = False
+    for line in sys.stdin:
+        fields = line.split()
+        if len(fields) >= 3 and fields[2] == "refs/heads/" + BASE:
+            moved = True
+    if not moved:
+        return
 
-# Branches checked out in a working copy (git refuses to move those), and of those, each one in a
-# clean worktree under .claude/worktrees with no rebase under way, by where it is ("path branch").
-busy=$(git -C "$top" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')
-own=$(git -C "$top" worktree list --porcelain | awk '/^worktree /{w=substr($0,10)} /^branch refs\/heads\//{print w, substr($0,19)}' \
-    | while read -r w b; do
-        case $w in "$top/.claude/worktrees/"*) ;; *) continue ;; esac
-        [ -z "$(git -C "$w" status --porcelain 2>/dev/null)" ] || continue
-        [ -d "$(git -C "$w" rev-parse --git-path rebase-merge)" ] && continue
-        [ -d "$(git -C "$w" rev-parse --git-path rebase-apply)" ] && continue
-        echo "$w $b"
-    done)
+    git_dir = git("rev-parse", "--absolute-git-dir", cwd=os.getcwd())
+    if not git_dir:
+        return
+    top = os.path.dirname(git_dir)
+    log = os.path.join(git_dir, "auto-rebase.log")
+    tmp = os.path.join(git_dir, "auto-rebase")
 
-# The clean worktree branch `b` is checked out in, if any.
-where() {
-    echo "$own" | awk -v b="$1" '$2 == b { print $1 }'
-}
+    def say(message):
+        print("auto-rebase: " + message, flush=True)
+        with open(log, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
 
-branches=$(git -C "$top" for-each-ref --format='%(refname:short)' refs/heads | grep -vx "$base")
+    def g(*args, cwd=top):
+        return git(*args, cwd=cwd)
 
-# How far each branch was ahead before, to tell a landed branch from a new empty one.
-ahead() {
-    git -C "$top" rev-list --count "$base..$1"
-}
+    say("%s moved to %s" % (BASE, g("rev-parse", "--short", BASE)))
 
-for b in $branches; do
-    eval "before_$(echo "$b" | tr -c 'A-Za-z0-9\n' _)=$(ahead "$b")"
-done
+    g("worktree", "remove", "--force", tmp)
+    g("worktree", "prune")
+    if g("worktree", "add", "-q", "--detach", tmp, BASE) is None:
+        say("no worktree, nothing done")
+        return
 
-for b in $branches; do
-    wt=$(where "$b")
-    if [ -z "$wt" ] && echo "$busy" | grep -qx "$b"; then
-        say "$b: checked out, left alone"
-        continue
-    fi
+    # Branches checked out in a working copy (git refuses to move those), and of those, each one in
+    # a clean worktree under .claude/worktrees with no rebase under way, by where it is.
+    busy, own, path = set(), {}, ""
+    for line in (g("worktree", "list", "--porcelain") or "").splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line.startswith("branch refs/heads/"):
+            name = line[len("branch refs/heads/"):]
+            busy.add(name)
+            if not path.startswith(os.path.join(top, ".claude", "worktrees") + os.sep):
+                continue
+            if g("status", "--porcelain", cwd=path):
+                continue
+            under_way = False
+            for state in ("rebase-merge", "rebase-apply"):
+                where = g("rev-parse", "--git-path", state, cwd=path)
+                if where and os.path.isdir(os.path.join(path, where)):
+                    under_way = True
+            if not under_way:
+                own[name] = path
 
-    # A branch another one is built on moves with that one (--update-refs).
-    tip=1
-    for other in $branches; do
-        if [ "$other" != "$b" ] && git -C "$top" merge-base --is-ancestor "$b" "$other" \
-            && ! git -C "$top" merge-base --is-ancestor "$other" "$b"; then
-            tip=
-        fi
-    done
-    [ -n "$tip" ] || continue
+    names = [n for n in (g("for-each-ref", "--format=%(refname:short)", "refs/heads") or "").splitlines() if n != BASE]
 
-    git -C "$top" merge-base --is-ancestor "$base" "$b" && continue
+    def is_ancestor(a, b):
+        return g("merge-base", "--is-ancestor", a, b) is not None
 
-    # In its own clean worktree: rebased there (git will not check it out twice).
-    run=${wt:-$tmp}
-    if [ -n "$wt" ]; then
-        set -- rebase -q --update-refs "$base"
-    else
-        set -- rebase -q --update-refs "$base" "$b"
-    fi
+    def landed(name):
+        """Every commit of the branch is in the base by its change (git cherry: no +)."""
+        return not any(l.startswith("+") for l in (g("cherry", BASE, name) or "").splitlines())
 
-    if git -C "$run" -c advice.skippedCherryPicks=false "$@" >/dev/null 2>&1; then
-        say "$b: rebased${wt:+ in its worktree}"
-    else
-        git -C "$run" rebase --abort 2>/dev/null
-        say "$b: conflicts, left for a person"
-    fi
+    # How far each branch was ahead before, to tell a landed branch from a new empty one.
+    before = {n: int(g("rev-list", "--count", "%s..%s" % (BASE, n)) or 0) for n in names}
 
-    [ -n "$wt" ] || git -C "$tmp" checkout -q --detach "$base"
-done
+    for name in names:
+        wt = own.get(name)
+        if not wt and name in busy:
+            say("%s: checked out, left alone" % name)
+            continue
 
-# A branch that had commits, every one of them now in the base by its change (git cherry: no +),
-# has landed. Counted by change, not by commit: a landing re-signs the commits, and a landed branch
-# in the middle of a stack is no tip, so nothing above moved it.
-for b in $branches; do
-    wt=$(where "$b")
-    [ -z "$wt" ] && echo "$busy" | grep -qx "$b" && continue
-    git -C "$top" rev-parse -q --verify "refs/heads/$b" >/dev/null || continue
-    eval "before=\$before_$(echo "$b" | tr -c 'A-Za-z0-9\n' _)"
+        # A branch another one is built on moves with that one (--update-refs).
+        if any(o != name and is_ancestor(name, o) and not is_ancestor(o, name) for o in names):
+            continue
 
-    if [ "${before:-0}" -gt 0 ] && ! git -C "$top" cherry "$base" "$b" | grep -q '^+'; then
-        if [ -n "$wt" ]; then
-            git -C "$top" worktree remove "$wt" || continue
-        fi
-        git -C "$top" branch -q -D "$b" && say "$b: landed, deleted${wt:+ with its worktree}"
-    fi
-done
+        if is_ancestor(BASE, name):
+            continue
 
-git -C "$top" worktree remove --force "$tmp"
+        # In its own clean worktree: rebased there (git will not check it out twice).
+        run = wt or tmp
+        command = ["-c", "advice.skippedCherryPicks=false", "rebase", "-q", "--update-refs", BASE]
+        if not wt:
+            command.append(name)
+        if g(*command, cwd=run) is not None:
+            say("%s: rebased%s" % (name, " in its worktree" if wt else ""))
+        else:
+            g("rebase", "--abort", cwd=run)
+            say("%s: conflicts, left for a person" % name)
 
-# The working copy, when it sits detached and clean (as on the VM), follows the base, so what a
-# landing changed is there for the next piece of work.
-if [ -z "$(git -C "$top" symbolic-ref -q HEAD)" ] && [ -z "$(git -C "$top" status --porcelain)" ]; then
-    git -C "$top" checkout -q --detach "$base" && say "working copy moved to $base"
-fi
-exit 0
+        if not wt:
+            g("checkout", "-q", "--detach", BASE, cwd=tmp)
+
+    # A branch that had commits, every one of them now in the base by its change, has landed.
+    # Counted by change, not by commit: a landing re-signs the commits, and a landed branch in the
+    # middle of a stack is no tip, so nothing above moved it.
+    for name in names:
+        wt = own.get(name)
+        if not wt and name in busy:
+            continue
+        if g("rev-parse", "-q", "--verify", "refs/heads/" + name) is None:
+            continue
+
+        if before.get(name, 0) > 0 and landed(name):
+            if wt and g("worktree", "remove", wt) is None:
+                continue
+            if g("branch", "-q", "-D", name) is not None:
+                say("%s: landed, deleted%s" % (name, " with its worktree" if wt else ""))
+
+    g("worktree", "remove", "--force", tmp)
+
+    # The working copy, when it sits detached and clean (as on the VM), follows the base, so what a
+    # landing changed is there for the next piece of work.
+    if g("symbolic-ref", "-q", "HEAD") is None and not g("status", "--porcelain"):
+        if g("checkout", "-q", "--detach", BASE) is not None:
+            say("working copy moved to " + BASE)
+
+
+try:
+    main()
+except OSError:
+    pass
+sys.exit(0)
