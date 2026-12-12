@@ -22,6 +22,45 @@ class Usage(Sandbox):
         self.assertIn("not found", result.stderr)
 
 
+class Prefixes(Sandbox):
+    def test_a_start_of_a_name_runs_the_command(self):
+        for word in ("sh", "sho", "show"):
+            result = self.dvm(word, "20")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("+more: add more", result.stdout)
+        self.assertIn("diff --git", self.dvm("dif", "20").stdout)
+        self.assertEqual(self.dvm("us", "10").returncode, 0)
+        self.assertEqual(git(self.host, "config", "dvm.branch"), "10-notes")
+        self.assertIn("already the VM's latest", self.dvm("reu").stdout)
+
+    def test_the_short_forms_are_themselves(self):
+        self.assertIn("+more: add more", self.dvm("s", "20").stdout)
+        self.assertIn("diff --git", self.dvm("d", "20").stdout)
+        result = self.dvm("l")  # on master: land refuses, so it ran land and not some other command
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("dvm land works on rebase-target", result.stderr)
+
+    def test_a_start_that_fits_two_commands_is_refused(self):
+        result = self.dvm("di", "20")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('"di" starts more than one command: diff, disallow', result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_screenshots_and_its_older_names(self):
+        shots = os.path.join(self.tmp, "shots")
+        os.mkdir(shots)
+        open(os.path.join(shots, "a.png"), "w").close()
+        for word in ("sc", "screenshots", "shots", "ss"):
+            self.assertEqual(self.dvm(word, "1", SHOTS_DIR=shots).returncode, 0, word)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("scp")]), 4)
+
+    def test_what_is_not_a_command_prints_the_usage(self):
+        for word in ("zzz", "shotsx"):
+            result = self.dvm(word)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("dvm ls, list, branches, graph, g", result.stdout)
+
+
 class Branches(Sandbox):
     def setUp(self):
         super().setUp()

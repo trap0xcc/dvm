@@ -32,7 +32,8 @@
   dvm land, l          after reviewing, on rebase-target: rebase it onto master
                          (re-signing each commit), push it as the VM's rebase-target, and
                          move master up to it
-  dvm ss, shots [ARGS] pick recent screenshots and copy them to the VM (dvm shots -h)
+  dvm ss, screenshots [ARGS]
+                       (also shots) pick recent screenshots and copy them to the VM (dvm shots -h)
   dvm allow            the network access the VM asked for: reads its request file over ssh,
                          and for each host asks, then runs devvm network allow HOST. The
                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
@@ -42,6 +43,10 @@
                          file, what devvm network allow wrote; not a rule devvm's built-in
                          policies also give), asks about each, and for a yes runs
                          devvm network rm RULE (with -a, all of them, without asking)
+
+A command can be typed as the start of its name when only one command starts that way: dvm sh
+is dvm show, dvm dif is dvm diff. The short forms above (s, d, l, ss) are always themselves; a
+start that fits more than one command is refused, and says which.
 
 Settings, from the environment:
   DEVVM_REMOTE  the VM's git remote          (default devvm)
@@ -644,30 +649,43 @@ def disallow(args):
             print("kept: " + rule)
 
 
+# The commands: a name, the other names that are always exactly that command, and what runs it.
+# A start of a name (not of an alias) also finds it, as long as only one name starts that way.
+def commands():
+    return [
+        ("branches", ("ls", "list"), lambda args: branches() if args[:1] == ["-l"] else graph()),
+        ("graph", ("g",), lambda args: graph()),
+        ("show", ("s",), show),
+        ("diff", ("d",), diff_branch),
+        ("use", ("u",), use),
+        ("land", ("l",), lambda args: land()),
+        ("reuse", ("r",), lambda args: reuse()),
+        ("next", ("n",), lambda args: next_branch()),
+        ("screenshots", ("ss", "shots"), shots),
+        ("allow", (), lambda args: allow()),
+        ("disallow", (), disallow),
+    ]
+
+
+def find_command(word):
+    """The command a word names: exactly, or as the one start of a name it is; None if neither."""
+    table = commands()
+    for name, aliases, run_it in table:
+        if word == name or word in aliases:
+            return run_it
+    if not word:
+        return None
+    starts = [(name, run_it) for name, _, run_it in table if name.startswith(word)]
+    if len(starts) > 1:
+        die('"%s" starts more than one command: %s' % (word, ", ".join(name for name, _ in starts)))
+    return starts[0][1] if starts else None
+
+
 def main(argv):
     command, args = (argv[0] if argv else ""), argv[1:]
-    if command in ("branches", "ls", "list"):
-        branches() if args[:1] == ["-l"] else graph()
-    elif command in ("graph", "g"):
-        graph()
-    elif command in ("show", "s"):
-        show(args)
-    elif command in ("diff", "d"):
-        diff_branch(args)
-    elif command in ("use", "u"):
-        use(args)
-    elif command in ("land", "l"):
-        land()
-    elif command in ("reuse", "r"):
-        reuse()
-    elif command in ("next", "n"):
-        next_branch()
-    elif command in ("shots", "ss"):
-        shots(args)
-    elif command == "allow":
-        allow()
-    elif command == "disallow":
-        disallow(args)
+    run_it = find_command(command)
+    if run_it:
+        run_it(args)
     else:
         sys.stdout.write(__doc__.lstrip("\n"))
 
