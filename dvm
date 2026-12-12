@@ -37,6 +37,10 @@
 #                          and for each host asks, then runs devvm network allow HOST. The
 #                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
 #                          host name is skipped, and what is read is removed from the VM
+#   dvm disallow         the inverse: lists the rules added to the VM itself (its own policy
+#                          file, what devvm network allow wrote; not a rule devvm's built-in
+#                          policies also give), asks about each, and for a yes runs
+#                          devvm network rm RULE
 #
 # Settings, from the environment:
 #   DEVVM_REMOTE  the VM's git remote          (default devvm)
@@ -525,6 +529,48 @@ allow() {
     done <<<"$taken"
 }
 
+# The rules added to this VM, each one removed when the person says yes. devvm network lists the
+# allowlist policy by policy: a built-in one under "# devvm: name", a file under its path. Only
+# the VM's own policy file (.../vms/ID/policy, where devvm network allow writes) is offered, and
+# not a rule a built-in policy lists as well: that one stays allowed whatever the file says.
+disallow() {
+    local rule_re='^[A-Za-z0-9*][A-Za-z0-9.*:-]*$'
+    local out line section= rule answer
+    local -a rules=() mine=()
+    local -A core=() seen=()
+
+    out=$(devvm network) || exit 1
+    while IFS= read -r line; do
+        case $line in
+            '# '*) section=${line#'# '} ;;
+            '  '*)
+                rule=${line#'  '}
+                case $section in
+                    */vms/*/policy) mine+=("$rule") ;;
+                    /*) ;;
+                    *) core[$rule]=1 ;;
+                esac ;;
+        esac
+    done <<<"$out"
+
+    for rule in "${mine[@]}"; do
+        [[ $rule =~ $rule_re ]] && [ -z "${seen[$rule]:-}${core[$rule]:-}" ] || continue
+        seen[$rule]=1
+        rules+=("$rule")
+    done
+
+    [ "${#rules[@]}" -gt 0 ] || { echo "no rules of your own to remove"; return 0; }
+
+    for rule in "${rules[@]}"; do
+        read -r -p "remove $rule? [y/N] " answer || answer=
+        if [ "$answer" = y ]; then
+            devvm network rm "$rule" || echo "devvm network rm $rule failed" >&2
+        else
+            echo "kept: $rule"
+        fi
+    done
+}
+
 case ${1:-} in
     branches | ls | list)
         if [ "${2:-}" = -l ]; then branches; else graph; fi ;;
@@ -537,5 +583,6 @@ case ${1:-} in
     next | n) next ;;
     shots | ss) shift; shots "$@" ;;
     allow) allow ;;
+    disallow) disallow ;;
     *) usage ;;
 esac
