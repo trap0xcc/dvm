@@ -268,7 +268,8 @@ def graph():
         line = keep.sub(r"@@\1\2", line)
         line = line.replace(remote + "/", "").replace("@@", remote + "/")
         lines.append(line)
-    page("\n".join(lines) + "\n")
+    if lines:
+        page("\n".join(lines) + "\n")
 
 
 # The options show and diff share: --stat, a branch, and after -- the files or directories to keep

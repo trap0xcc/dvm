@@ -35,6 +35,18 @@ class Branches(Sandbox):
             self.assertIn(name, out)
         self.assertNotIn("release: only marks a point", out)
 
+    def test_graph_with_no_branches_prints_nothing(self):
+        for name in ("10-notes", "20-more", "30-solo", "1.1.x"):
+            git(self.vm, "branch", "-D", name)
+        result = self.dvm("ls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_long_list_with_no_branches_prints_nothing(self):
+        for name in ("10-notes", "20-more", "30-solo", "1.1.x"):
+            git(self.vm, "branch", "-D", name)
+        self.assertEqual(self.dvm("ls", "-l").stdout, "")
+
     def test_long_list_shows_what_each_is_built_on(self):
         out = self.dvm("ls", "-l").stdout.splitlines()
         by_name = {line.split()[0]: line for line in out if line[:1].isdigit()}
