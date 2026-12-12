@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # When a push moves rebase-target (dvm land), rebase every branch onto it and delete the ones it
 # now holds, so the branches are ready for the next review without waiting for anyone. Installed
-# in the auras repository the pushes go to with `git config core.hooksPath <this checkout>/hooks`
+# in the repository the pushes go to with `git config core.hooksPath <this checkout>/hooks`
 # (the path is absolute: the hook lives here, outside the repository it serves). Plain git: the
 # tools container has no git, and these commits are made under the repository's own identity.
 #

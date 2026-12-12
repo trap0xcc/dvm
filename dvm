@@ -54,7 +54,7 @@ Settings, from the environment:
   DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
                   .envrc sets it: export DEVVM_USE_CMD='make install'
   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
-  SHOTS_DEST    where they go, as scp sees it (default devvm-auras:/tmp/)
+  SHOTS_DEST    where they go, as scp sees it (default: the VM, as DEVVM_SSH, then :/tmp/)
   SHOTS_MAX     the most to send in one go   (default 10)
   DEVVM_SSH     the VM, as ssh sees it       (default: the host of the DEVVM_REMOTE url)
   DEVVM_ALLOW_FILE  the VM's request file    (default /tmp/devvm-allow-requests)
@@ -66,6 +66,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 remote = os.environ.get("DEVVM_REMOTE", "devvm")
 base = os.environ.get("DEVVM_BASE", "rebase-target")
@@ -438,7 +439,7 @@ quits.
 
 def shots(args):
     directory = os.environ.get("SHOTS_DIR") or os.path.join(os.path.expanduser("~"), "Pictures", "screenshots")
-    dest = os.environ.get("SHOTS_DEST") or "devvm-auras:/tmp/"
+    dest = os.environ.get("SHOTS_DEST") or vm_target() + ":/tmp/"
     limit = int(os.environ.get("SHOTS_MAX") or 10)
     count, preview = 12, ""
 
@@ -570,6 +571,23 @@ def network_rules(check=False):
     return rules
 
 
+# The VM as ssh sees it: DEVVM_SSH, or the host in the url of the VM remote of the repository dvm
+# is run in (host:path, user@host:path or ssh://user@host/path), which ssh then looks up in its
+# config, where devvm writes each VM's address and key.
+def vm_target():
+    target = os.environ.get("DEVVM_SSH")
+    if target:
+        return target
+    url = run(["git", "remote", "get-url", remote], check=False, stderr=subprocess.DEVNULL)
+    if url.returncode:
+        die("no git remote called %s here (set DEVVM_REMOTE or DEVVM_SSH)" % remote)
+    url = url.stdout.strip()
+    if url.startswith("ssh://"):
+        parts = urllib.parse.urlsplit(url)
+        return (parts.username + "@" if parts.username else "") + (parts.hostname or "")
+    return url.split(":", 1)[0]
+
+
 # Network access the VM asked for. The VM writes "HOST<TAB>reason" lines to a file; this takes
 # the file (a rename, so a request added meanwhile waits for the next time), and runs devvm
 # network allow for each host the person says yes to. The VM is the sandbox, so what it wrote is
@@ -577,10 +595,7 @@ def network_rules(check=False):
 # A host the VM can already reach (any policy lists it) is not asked about again.
 def allow():
     path = os.environ.get("DEVVM_ALLOW_FILE") or "/tmp/devvm-allow-requests"
-    target = os.environ.get("DEVVM_SSH")
-    if not target:
-        url = run(["git", "remote", "get-url", remote]).stdout.strip()
-        target = url.split(":", 1)[0]
+    target = vm_target()
 
     taken = subprocess.run(
         ["ssh", target, "mv -f '%s' '%s.taken' && cat '%s.taken' && rm -f '%s.taken'" % (path, path, path, path)],

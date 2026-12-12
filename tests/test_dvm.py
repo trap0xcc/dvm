@@ -277,7 +277,7 @@ class Shots(Sandbox):
         open(os.path.join(self.shots, "notes.txt"), "w").close()
 
     def ss(self, *args, **kw):
-        return self.dvm("ss", *args, SHOTS_DIR=self.shots, **kw)
+        return self.dvm("ss", *args, SHOTS_DIR=self.shots, **{"DEVVM_SSH": "fakevm", **kw})
 
     def test_lists_the_newest_first_and_quits_on_enter(self):
         result = self.ss(input="\n")
@@ -290,13 +290,13 @@ class Shots(Sandbox):
     def test_send_numbers_and_ranges(self):
         result = self.ss("1", "3")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls(), ["scp -q -- %s %s devvm-auras:/tmp/" % (self.files[2], self.files[0])])
-        self.assertIn("sent to devvm-auras:/tmp/:", result.stdout)
+        self.assertEqual(self.calls(), ["scp -q -- %s %s fakevm:/tmp/" % (self.files[2], self.files[0])])
+        self.assertIn("sent to fakevm:/tmp/:", result.stdout)
         self.assertIn("  new.png", result.stdout)
 
     def test_a_range_is_in_order_and_each_file_once(self):
         self.ss("2-3", "3")
-        self.assertEqual(self.calls(), ["scp -q -- %s %s devvm-auras:/tmp/" % (self.files[1], self.files[0])])
+        self.assertEqual(self.calls(), ["scp -q -- %s %s fakevm:/tmp/" % (self.files[1], self.files[0])])
 
     def test_destination_can_be_set(self):
         self.ss("1", SHOTS_DEST="elsewhere:/x/")
@@ -409,6 +409,20 @@ class Allow(Sandbox):
             f.write("a.example.com\tx\n")
         self.dvm("allow", input="y\n", DEVVM_ALLOW_FILE=self.requests)
         self.assertEqual(self.calls()[0], "ssh somevm")
+
+    def test_other_url_forms_and_a_missing_remote(self):
+        for url, want in (("me@somevm:repo", "ssh me@somevm"), ("ssh://me@somevm:2222/srv/repo", "ssh me@somevm"),
+                          ("ssh://somevm/srv/repo", "ssh somevm")):
+            git(self.host, "remote", "set-url", "devvm", url)
+            with open(self.requests, "w") as f:
+                f.write("a.example.com\tx\n")
+            self.dvm("allow", input="y\n", DEVVM_ALLOW_FILE=self.requests)
+            self.assertEqual(self.calls()[0], want, url)
+            open(self.log, "w").close()
+        git(self.host, "remote", "remove", "devvm")
+        result = self.dvm("allow", DEVVM_ALLOW_FILE=self.requests)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no git remote called devvm here", result.stderr)
 
 
 LISTING = """allowlist
