@@ -79,18 +79,18 @@ class Sandbox(unittest.TestCase):
 
         self.vm = os.path.join(self.tmp, "vm")
         os.mkdir(self.vm)
-        git(self.vm, "init", "-q", "-b", "master")
+        git(self.vm, "init", "-q", "-b", "main")
         commit(self.vm, "base: start", "file.txt")
         git(self.vm, "branch", "rebase-target")
-        self.vm_branch("10-notes", "master", "notes: add a page")
+        self.vm_branch("10-notes", "main", "notes: add a page")
         self.vm_branch("20-more", "10-notes", "more: add more")
-        self.vm_branch("30-solo", "master", "solo: add one thing")
-        git(self.vm, "branch", "1.1.x", "master")
+        self.vm_branch("30-solo", "main", "solo: add one thing")
+        git(self.vm, "branch", "1.1.x", "main")
         git(self.vm, "checkout", "-q", "--detach", "rebase-target")
 
         self.host = os.path.join(self.tmp, "host")
         git(self.tmp, "clone", "-q", "-o", "devvm", self.vm, self.host)
-        git(self.host, "checkout", "-q", "master")
+        git(self.host, "checkout", "-q", "main")
 
     def vm_branch(self, name, start, *subjects):
         git(self.vm, "checkout", "-q", "-b", name, start)

@@ -36,7 +36,7 @@ class Prefixes(Sandbox):
     def test_the_short_forms_are_themselves(self):
         self.assertIn("+more: add more", self.dvm("s", "20").stdout)
         self.assertIn("diff --git", self.dvm("d", "20").stdout)
-        result = self.dvm("l")  # on master: land refuses, so it ran land and not some other command
+        result = self.dvm("l")  # on main: land refuses, so it ran land and not some other command
         self.assertEqual(result.returncode, 1)
         self.assertIn("dvm land works on rebase-target", result.stderr)
 
@@ -64,7 +64,7 @@ class Prefixes(Sandbox):
 class Branches(Sandbox):
     def setUp(self):
         super().setUp()
-        git(self.host, "branch", "rebase-target", "master")  # the host's own, as dvm use leaves it
+        git(self.host, "branch", "rebase-target", "main")  # the host's own, as dvm use leaves it
 
     def test_graph_lists_the_branches_but_not_release_branches(self):
         self.vm_branch("1.2.x", "20-more", "release: only marks a point")
@@ -176,13 +176,13 @@ class Use(Sandbox):
         commit(self.host, "landed: something new")
         result = self.dvm("use", "30")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("rebased onto master", result.stdout)
-        git(self.host, "merge-base", "--is-ancestor", "master", "HEAD")
+        self.assertIn("rebased onto main", result.stdout)
+        git(self.host, "merge-base", "--is-ancestor", "main", "HEAD")
 
     def test_use_a_branch_that_does_not_rebase_cleanly(self):
         commit(self.vm, "clash: vm side", "file.txt", "vm\n")  # on a detached head: not a branch
         git(self.vm, "checkout", "-q", "--detach", "rebase-target")
-        self.vm_branch("40-clash", "master", "clash: change file")
+        self.vm_branch("40-clash", "main", "clash: change file")
         with open(os.path.join(self.vm, "file.txt"), "w") as f:
             f.write("branch side\n")
         git(self.vm, "commit", "-q", "-am", "clash: edit file")
@@ -192,14 +192,14 @@ class Use(Sandbox):
         git(self.host, "commit", "-q", "-am", "landed: edit file")
         result = self.dvm("use", "40")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("does not rebase cleanly onto master", result.stderr)
+        self.assertIn("does not rebase cleanly onto main", result.stderr)
 
     def test_use_asks_before_discarding_changes(self):
         with open(os.path.join(self.host, "file.txt"), "a") as f:
             f.write("local edit\n")
         refused = self.dvm("use", "10", input="n\n")
         self.assertEqual(refused.returncode, 1)
-        self.assertEqual(self.current("branch", "--show-current"), "master")
+        self.assertEqual(self.current("branch", "--show-current"), "main")
         accepted = self.dvm("use", "10", input="y\n")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertEqual(self.current("branch", "--show-current"), "rebase-target")
@@ -238,20 +238,28 @@ class Use(Sandbox):
 
 
 class Land(Sandbox):
-    def test_land_pushes_the_base_and_moves_master(self):
+    def test_land_pushes_the_base_and_moves_main(self):
         self.dvm("use", "10")
         head = git(self.host, "rev-parse", "HEAD")
         result = self.dvm("land")
         self.assertEqual(result.returncode, 0, result.stderr)
         landed = git(self.host, "rev-parse", "HEAD")
         self.assertEqual(git(self.vm, "rev-parse", "rebase-target"), landed)
-        self.assertEqual(git(self.host, "rev-parse", "master"), landed)
+        self.assertEqual(git(self.host, "rev-parse", "main"), landed)
         self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
         self.assertTrue(head)
 
+    def test_land_moves_the_branch_devvm_main_names(self):
+        # A repository that still calls its branch master says so in DEVVM_MAIN.
+        git(self.host, "branch", "-m", "main", "master")
+        self.dvm("use", "10", DEVVM_MAIN="master")
+        result = self.dvm("land", DEVVM_MAIN="master")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git(self.host, "rev-parse", "master"), git(self.host, "rev-parse", "HEAD"))
+
     def test_land_only_works_on_the_base(self):
         self.dvm("use", "10")
-        git(self.host, "checkout", "-q", "master")
+        git(self.host, "checkout", "-q", "main")
         result = self.dvm("land")
         self.assertEqual(result.returncode, 1)
         self.assertIn("dvm land works on rebase-target", result.stderr)

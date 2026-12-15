@@ -2,7 +2,7 @@
 """Helpers for working with a dev VM's branches of a repo, run from the host checkout.
 
   dvm ls, list, branches, graph, g
-                       the branches as a graph (git log --graph --oneline), from master up
+                       the branches as a graph (git log --graph --oneline), from main up
   dvm ls -l            the list below instead:
                        the VM's branches in review order (the number they start with), each
                          with its own commits not yet landed; one built on another says so,
@@ -13,15 +13,15 @@
   dvm show, s [--stat] [BRANCH] [-- PATH...]
                        a branch's commits in full, each with its diff (with --stat, the
                          files they change instead); without a branch, what dvm use last
-                         put here, as it is here (on master)
+                         put here, as it is here (on main)
   dvm diff, d [--stat] [BRANCH] [-- PATH...]
                        a branch's changes as one diff, as if its commits were squashed
                          (with --stat, one summary of the files); without a branch, what
-                         dvm use last put here, against master
+                         dvm use last put here, against main
   -- PATH...           after either: only those files and directories, as in git
   dvm use, u BRANCH    fetch, and make your local rebase-target the VM's BRANCH (switch to
                          it and reset it there, discarding local changes after asking if
-                         there are any), rebase it onto master (so what has landed drops
+                         there are any), rebase it onto main (so what has landed drops
                          out; on a conflict it stops: wait for the VM to rebase it), and
                          run DEVVM_USE_CMD, if set
   BRANCH               its whole name, its number or any part of it: "dvm use 10",
@@ -29,9 +29,9 @@
   dvm next, n          dvm use on the lowest-numbered branch, the next to land
   dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
                          copy of it (the "(old)" in dvm ls)
-  dvm land, l          after reviewing, on rebase-target: rebase it onto master
+  dvm land, l          after reviewing, on rebase-target: rebase it onto main
                          (re-signing each commit), push it as the VM's rebase-target, and
-                         move master up to it
+                         move main up to it
   dvm ss, screenshots [ARGS]
                        (also shots) pick recent screenshots and copy them to the VM (dvm shots -h)
   dvm allow            the network access the VM asked for: reads its request file over ssh,
@@ -51,6 +51,7 @@ start that fits more than one command is refused, and says which.
 Settings, from the environment:
   DEVVM_REMOTE  the VM's git remote          (default devvm)
   DEVVM_BASE    the branch merges go into    (default rebase-target)
+  DEVVM_MAIN    your branch of what landed   (default main)
   DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
                   .envrc sets it: export DEVVM_USE_CMD='make install'
   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
@@ -70,6 +71,7 @@ import urllib.parse
 
 remote = os.environ.get("DEVVM_REMOTE", "devvm")
 base = os.environ.get("DEVVM_BASE", "rebase-target")
+main_branch = os.environ.get("DEVVM_MAIN", "main")
 
 
 def die(message, code=1):
@@ -192,11 +194,11 @@ def cherry_added(*args):
 
 # Whether what is checked out here is the VM's latest `ref`: the very commits once the VM has
 # rebased it onto what has landed (a copy with the same changes but other commits, from before a
-# rebase, is old); before that, the same changes (dvm use rebased them onto master here).
+# rebase, is old); before that, the same changes (dvm use rebased them onto main here).
 def latest(ref):
-    if git_ok("merge-base", "--is-ancestor", "master", ref):
+    if git_ok("merge-base", "--is-ancestor", main_branch, ref):
         return git("rev-parse", "HEAD") == git("rev-parse", ref)
-    return not cherry_added(ref, "HEAD", "master") and not cherry_added("HEAD", ref, "%s/%s" % (remote, base))
+    return not cherry_added(ref, "HEAD", main_branch) and not cherry_added("HEAD", ref, "%s/%s" % (remote, base))
 
 
 def branches():
@@ -256,7 +258,7 @@ def branches():
 
 
 # The branches as a graph (git log --graph): every reviewed branch and the VM's base, down to
-# master (the last commit shown, marked o). Names without the remote's prefix.
+# main (the last commit shown, marked o). Names without the remote's prefix.
 def graph():
     fetch()
 
@@ -265,9 +267,9 @@ def graph():
     # name to tell the two apart.
     log = git(
         "log", "--graph", "--boundary", "--color=" + color, "--decorate-refs=refs/remotes/%s/" % remote,
-        "--decorate-refs=refs/heads/master", "--decorate-refs=refs/heads/" + base, "--decorate-refs=HEAD",
+        "--decorate-refs=refs/heads/" + main_branch, "--decorate-refs=refs/heads/" + base, "--decorate-refs=HEAD",
         "--decorate-refs-exclude=refs/remotes/%s/HEAD" % remote, "--format=%C(auto)%h%d %s",
-        *reviewed(), "%s/%s" % (remote, base), "HEAD", base, "--not", "master")
+        *reviewed(), "%s/%s" % (remote, base), "HEAD", base, "--not", main_branch)
     keep = re.compile("%s/(%s)([^-A-Za-z0-9_.]|$)" % (re.escape(remote), re.escape(base)))
     lines = []
     for line in log.splitlines():
@@ -308,12 +310,12 @@ def show(args):
     log = ["log", "--color=" + color, detail, "--format=%n%C(yellow)%h%Creset %s%n%n%b"]
 
     if not branch:
-        # What dvm use last put here, as it is here: what HEAD adds to master.
+        # What dvm use last put here, as it is here: what HEAD adds to main.
         checked_out_here()
-        if git("rev-list", "--count", "master..HEAD") == "0":
-            print("nothing here on top of master", file=sys.stderr)
+        if git("rev-list", "--count", main_branch + "..HEAD") == "0":
+            print("nothing here on top of %s" % main_branch, file=sys.stderr)
             return
-        page(run(["git", *log, "master..HEAD", "--", *paths]).stdout)
+        page(run(["git", *log, main_branch + "..HEAD", "--", *paths]).stdout)
         return
 
     ref = resolve(branch)
@@ -323,7 +325,7 @@ def show(args):
     page(run(["git", *log, "%s..%s" % (below or "%s/%s" % (remote, base), ref), "--", *paths]).stdout)
 
 
-# A branch's own commits as one change: what they add to where it starts (master for what is
+# A branch's own commits as one change: what they add to where it starts (main for what is
 # checked out here, else the branch it is built on, or the VM's base), with three dots, so
 # what that start gained since does not show reversed.
 def diff_branch(args):
@@ -339,7 +341,7 @@ def diff_branch(args):
         start = start or "%s/%s" % (remote, base)
     else:
         checked_out_here()
-        start, to = "master", "HEAD"
+        start, to = main_branch, "HEAD"
 
     color = "always" if tty() else "never"
     page(run(["git", "diff", "--color=" + color, detail, "%s...%s" % (start, to), "--", *paths]).stdout)
@@ -362,16 +364,16 @@ def use(args):
             sys.exit(1)
 
     # Your local rebase-target becomes the branch (made if missing, reset if not): what is
-    # reviewed and landed is always on it. master is never moved here.
+    # reviewed and landed is always on it. main is never moved here.
     git("checkout", "-q", "-B", base, ref)
 
     # On top of what has landed (the VM may not have rebased it yet): what has landed drops out.
-    if not git_ok("merge-base", "--is-ancestor", "master", "HEAD"):
-        if not git_ok("rebase", "-q", "master"):
+    if not git_ok("merge-base", "--is-ancestor", main_branch, "HEAD"):
+        if not git_ok("rebase", "-q", main_branch):
             git("rebase", "--abort")
             git("checkout", "-q", "-B", base, ref)
-            die("%s does not rebase cleanly onto master: wait for the VM to rebase it" % branch)
-        print("rebased onto master")
+            die("%s does not rebase cleanly onto %s: wait for the VM to rebase it" % (branch, main_branch))
+        print("rebased onto " + main_branch)
 
     git("config", "dvm.branch", branch)
     print(git("log", "-1", "--format=on %s: %%h %%s" % branch))
@@ -422,9 +424,9 @@ def land():
         die("dvm land works on %s, where dvm use puts a branch, not on %s" % (base, on or "a detached HEAD"))
     if git_config("dvm.branch") is None:
         die("nothing checked out with dvm use yet")
-    run(["git", "rebase", "-f", "master"], capture=False)
+    run(["git", "rebase", "-f", main_branch], capture=False)
     run(["git", "push", remote, "HEAD:" + base], capture=False)
-    run(["git", "push", ".", "HEAD:master"], capture=False)
+    run(["git", "push", ".", "HEAD:" + main_branch], capture=False)
 
 
 SHOTS_HELP = """dvm shots              list the newest screenshots, then ask which to send
