@@ -44,7 +44,10 @@ def main():
     git_dir = git("rev-parse", "--absolute-git-dir", cwd=os.getcwd())
     if not git_dir:
         return
-    top = os.path.dirname(git_dir)
+    # Where the branches and .claude/worktrees are: a bare repository's own directory (the VM's
+    # repositories the host pushes to), else the working copy above .git.
+    bare = git("rev-parse", "--is-bare-repository", cwd=os.getcwd()) == "true"
+    top = git_dir if bare else os.path.dirname(git_dir)
     log = os.path.join(git_dir, "auto-rebase.log")
     tmp = os.path.join(git_dir, "auto-rebase")
 

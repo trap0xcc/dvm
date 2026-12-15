@@ -194,6 +194,21 @@ class Hook(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "auto-rebase")))
         self.assertNotIn("auto-rebase", git(self.repo, "worktree", "list"))
 
+    def test_a_bare_repository_is_served_too(self):
+        # The VM's repositories are bare: the hook runs in the repository's own directory, and its
+        # worktrees are under it.
+        self.branch("10-feature", "feature: add")
+        self.move_base()
+        bare = os.path.join(self.tmp, "bare.git")
+        git(self.tmp, "clone", "-q", "--bare", self.repo, bare)
+        env = {**os.environ, **GIT_ENV, "GIT_DIR": "."}
+        result = subprocess.run([HOOK], cwd=bare, env=env, input="0 1 refs/heads/rebase-target\n",
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("10-feature: rebased", result.stdout)
+        self.assertEqual(git(bare, "rev-parse", "10-feature^"), git(bare, "rev-parse", "rebase-target"))
+        self.assertEqual(git(bare, "worktree", "list", "--porcelain").count("worktree "), 1)
+
     def test_the_hook_survives_its_own_environment(self):
         # Git runs it with GIT_DIR set, and in the git directory, not the working tree.
         self.branch("10-a", "a: change")
