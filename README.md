@@ -46,6 +46,20 @@ git -C <repository> config core.hooksPath <dvm checkout>/hooks
 Pull that checkout to update the hook. It works in a working copy and in a
 bare repository.
 
+## Working with an agent
+
+`skills/dvm-workflow/SKILL.md` tells a coding agent on the VM how to work
+with dvm: `wip-` branches in worktrees while unfinished, numbered branches
+only when complete and checked, how to delegate to subagents and fan their
+work into one chain, and how to tell you what to run next. To load it as a
+Claude Code skill on the VM:
+
+```sh
+make install-skill                 # links it into ~/.claude/skills
+```
+
+`make uninstall-skill` removes that link (and only a link to this checkout).
+
 ## Commands
 
 `dvm` with no command prints the full help. A command can be typed as the
