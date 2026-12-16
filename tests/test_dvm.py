@@ -195,6 +195,24 @@ class Use(Sandbox):
         self.assertEqual(result.returncode, 1)
         self.assertIn("does not rebase cleanly onto main", result.stderr)
 
+    def test_reset_goes_back_to_main_and_forgets_the_branch(self):
+        self.dvm("use", "10")
+        result = self.dvm("reset", DEVVM_USE_CMD="echo ran > used.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current("branch", "--show-current"), "rebase-target")
+        self.assertEqual(self.current("rev-parse", "HEAD"), self.current("rev-parse", "main"))
+        self.assertNotIn("dvm.branch", self.current("config", "--list"))
+        self.assertTrue(os.path.exists(os.path.join(self.host, "used.txt")))
+        self.assertIn("nothing checked out with dvm use yet", self.dvm("land").stderr)
+
+    def test_reset_asks_before_discarding_changes(self):
+        self.dvm("use", "10")
+        with open(os.path.join(self.host, "notes.txt"), "a") as f:
+            f.write("local edit\n")
+        result = self.dvm("reset", input="n\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.current("config", "dvm.branch"), "10-notes")
+
     def test_use_asks_before_discarding_changes(self):
         with open(os.path.join(self.host, "file.txt"), "a") as f:
             f.write("local edit\n")

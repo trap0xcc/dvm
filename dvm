@@ -33,6 +33,10 @@
                          "dvm show notes"; it says which branch it picked. One that several
                          remotes have is refused, listing them as remote/branch: name that
                          one ("dvm use devvm-a/10")
+  dvm reset            done testing a branch without landing it: make rebase-target main
+                         again (asking first if there are local changes), forget the
+                         branch (so land refuses), and run DEVVM_USE_CMD, if set, to put
+                         back what has landed
   dvm next, n          dvm use on the lowest-numbered branch (of all remotes), the next to land
   dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
                          copy of it (the "(old)" in dvm ls)
@@ -482,6 +486,26 @@ def use(args):
     git("config", "dvm.branch", branch)
     git("config", "dvm.remote", remote)
     print(git("log", "-1", "--format=on %s: %%h %%s" % branch))
+    command = os.environ.get("DEVVM_USE_CMD")
+    if command:
+        sys.stdout.flush()
+        result = subprocess.run(command, shell=True)
+        if result.returncode:
+            sys.exit(result.returncode)
+
+
+# Back from dvm use without landing: rebase-target is main again, and nothing is recorded to land.
+def reset(args=()):
+    status = git("status", "--porcelain")
+    if status:
+        print(git("status", "--short"))
+        if ask("discard these changes and go back to %s? [y/N] " % main_branch) != "y":
+            sys.exit(1)
+
+    git("checkout", "-q", "-B", base, main_branch)
+    for key in ("dvm.branch", "dvm.remote"):
+        git_ok("config", "--unset", key)
+    print(git("log", "-1", "--format=on %s: %%h %%s" % main_branch))
     command = os.environ.get("DEVVM_USE_CMD")
     if command:
         sys.stdout.flush()
@@ -945,6 +969,7 @@ def commands():
         ("publish", ("push",), publish),
         ("outgoing", ("out",), outgoing),
         ("reuse", ("r",), lambda args: reuse()),
+        ("reset", (), reset),
         ("next", ("n",), lambda args: next_branch()),
         ("screenshots", ("ss", "shots"), shots),
         ("allow", (), lambda args: allow()),

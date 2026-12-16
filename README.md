@@ -75,6 +75,7 @@ start of its name when only one command starts that way (`dvm sh` is
 | `dvm use BRANCH` | Check a branch out here to review |
 | `dvm next` | `dvm use` on the next branch to land |
 | `dvm reuse` | `dvm use` again, for the VM's newer copy |
+| `dvm reset` | Back to `main` after testing, without landing |
 | `dvm land` | Land the branch checked out here, to its VM |
 | `dvm land BRANCH` | `dvm use BRANCH`, then land it |
 | `dvm publish [REMOTE]` | Push `main` to `origin` (alias `push`) |
