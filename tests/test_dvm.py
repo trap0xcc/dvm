@@ -397,6 +397,30 @@ class Publish(PublicRemote):
         self.assertEqual(result.returncode, 1)
         self.assertIn("no remote named origin", result.stderr)
 
+    def unreachable_origin(self):
+        # An ssh that logs what it was given and cannot connect, as for a host that is down.
+        fake = os.path.join(self.tmp, "fake-ssh")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "fake-ssh $*" >> "$STUB_LOG"\nexit 255\n')
+        os.chmod(fake, 0o755)
+        git(self.host, "remote", "set-url", "origin", "ssh://unreachable.invalid/origin.git")
+        return fake
+
+    def test_publish_gives_up_quickly_on_an_unreachable_host(self):
+        fake = self.unreachable_origin()
+        self.land_one()
+        result = self.dvm("publish", GIT_SSH_COMMAND=fake + " -i key")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot fetch from origin (unreachable, or it refused); nothing pushed", result.stderr)
+        # The command already set is kept, and the timeout comes after what it had.
+        self.assertTrue(any(c.startswith("fake-ssh -i key -o ConnectTimeout=10 ") for c in self.calls()), self.calls())
+
+    def test_publish_adds_the_timeout_to_core_sshcommand(self):
+        fake = self.unreachable_origin()
+        git(self.host, "config", "core.sshCommand", fake)
+        self.assertEqual(self.dvm("publish").returncode, 1)
+        self.assertTrue(any(c.startswith("fake-ssh -o ConnectTimeout=10 ") for c in self.calls()), self.calls())
+
 
 class Outgoing(PublicRemote):
     def refs(self):

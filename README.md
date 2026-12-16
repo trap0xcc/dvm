@@ -115,7 +115,11 @@ and refuses, changing nothing, when the remote's branch is not an ancestor of
 `main` (someone else pushed, or history was rewritten: look at it). When
 `main` is already there it says nothing to push; otherwise it lists the
 commits (the count, then up to 20, then `... and N more`) and pushes without
-asking.
+asking. Over ssh, its fetch and push (and `dvm outgoing`'s fetch) give up when
+the host cannot be reached within 10 seconds: dvm adds `-o ConnectTimeout=10`
+to the ssh command git would use (`GIT_SSH_COMMAND`, `core.sshCommand`, or
+`ssh`; a `ConnectTimeout` already in it wins, and `GIT_SSH` is left alone).
+Only the connection is timed, not a slow push once connected.
 
 **Outgoing.** `dvm outgoing` (`dvm out`, or `dvm o`) shows what `dvm publish`
 would do, and writes nothing. It fetches `origin` (or the remote named),

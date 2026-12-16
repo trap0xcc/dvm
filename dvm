@@ -56,7 +56,8 @@
                          fetches first and refuses when the remote's branch is not an
                          ancestor of main (someone else pushed, or history was rewritten:
                          look at it); with nothing new it says so; otherwise it lists the
-                         commits (count first, the newest 20) and pushes, without asking
+                         commits (count first, the newest 20) and pushes, without asking.
+                         Over ssh it gives up when it cannot connect within 10 seconds
   dvm outgoing, out [--stat | -p | -s] [REMOTE] [-- PATH...]
                        what publish would push, and what REMOTE (default origin) has that
                          main lacks: it fetches (saying so), prints one line ("main is 3
@@ -621,14 +622,33 @@ def public_remote(name):
     return remote
 
 
+# How long ssh waits to connect to a public remote before it gives up. Only the connection: once it
+# is up, a slow push takes as long as it takes.
+CONNECT_TIMEOUT = 10
+
+
+# The environment for git talking to a public remote over ssh: the ssh command git would use (from
+# GIT_SSH_COMMAND, core.sshCommand, or plain ssh) with a ConnectTimeout added after what is already
+# there, so a host that cannot be reached fails in seconds instead of hanging. ssh takes the first
+# value it is given, so a ConnectTimeout already in the command wins. GIT_SSH (a program, not a
+# command line) is left alone.
+def public_env():
+    env = dict(os.environ)
+    if "GIT_SSH" in env and "GIT_SSH_COMMAND" not in env:
+        return env
+    command = env.get("GIT_SSH_COMMAND") or git_config("core.sshCommand") or "ssh"
+    env["GIT_SSH_COMMAND"] = "%s -o ConnectTimeout=%d" % (command, CONNECT_TIMEOUT)
+    return env
+
+
 # Fetch the remote, saying so, and return main's counterpart there: its remote-tracking ref, or None
 # when the remote has no such branch.
 def fetch_public(remote, after):
     # Not git_ok: its output is discarded, and a prompt (an ssh key to touch, a passphrase, a host to
     # confirm) would look like a hang. Let git say what it is doing.
     print("fetching %s ..." % remote, flush=True)
-    if run(["git", "fetch", remote], check=False, capture=False).returncode:
-        die("cannot fetch from %s; %s" % (remote, after))
+    if run(["git", "fetch", remote], check=False, capture=False, env=public_env()).returncode:
+        die("cannot fetch from %s (unreachable, or it refused); %s" % (remote, after))
     ref = "refs/remotes/%s/%s" % (remote, main_branch)
     return ref if git_ok("rev-parse", "-q", "--verify", ref) else None
 
@@ -667,7 +687,8 @@ def publish(args):
     print("%s to push to %s/%s:" % (plural(len(lines), "commit"), remote, main_branch))
     list_commits(lines)
     sys.stdout.flush()
-    run(["git", "push", remote, "refs/heads/%s:refs/heads/%s" % (main_branch, main_branch)], capture=False)
+    run(["git", "push", remote, "refs/heads/%s:refs/heads/%s" % (main_branch, main_branch)], capture=False,
+        env=public_env())
 
 
 # What publish would push, and what the remote has that main lacks. Writes nothing: the fetch only
