@@ -286,6 +286,80 @@ class Land(Sandbox):
         self.assertIn("nothing checked out with dvm use yet", result.stderr)
 
 
+class Publish(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.origin = os.path.join(self.tmp, "origin.git")
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", self.origin)
+        git(self.host, "remote", "add", "origin", self.origin)
+
+    def land_one(self, subject="landed: one thing"):
+        return commit(self.host, subject)
+
+    def test_publish_pushes_the_new_commits_then_has_nothing_to_push(self):
+        self.land_one("landed: one")
+        self.land_one("landed: two")
+        git(self.host, "tag", "v1")
+        result = self.dvm("publish")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 commits to push to origin/main", result.stdout)
+        self.assertIn("landed: two", result.stdout)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), git(self.host, "rev-parse", "main"))
+        self.assertEqual(git(self.origin, "tag"), "")
+        self.assertEqual(git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split(), ["main"])
+        again = self.dvm("push")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("nothing to push", again.stdout)
+        self.land_one("landed: three")
+        self.assertIn("1 commit to push", self.dvm("pu").stdout)
+
+    def test_publish_lists_a_capped_number_of_commits(self):
+        for i in range(25):
+            self.land_one("landed: %d" % i)
+        out = self.dvm("publish").stdout
+        self.assertIn("26 commits to push", out)
+        self.assertIn("... and 6 more", out)
+
+    def test_publish_refuses_a_diverged_origin_and_leaves_it(self):
+        self.land_one("landed: one")
+        self.dvm("publish")
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", self.origin, other)
+        theirs = commit(other, "theirs: elsewhere")
+        git(other, "push", "-q", "origin", "main")
+        self.land_one("landed: two")
+        result = self.dvm("publish")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not an ancestor", result.stderr)
+        self.assertEqual(git(self.origin, "rev-parse", "main"), theirs)
+
+    def test_publish_follows_devvm_main(self):
+        git(self.host, "checkout", "-q", "-b", "trunk", "main")
+        commit(self.host, "trunk: only here")
+        result = self.dvm("publish", DEVVM_MAIN="trunk")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("origin/trunk", result.stdout)
+        self.assertEqual(git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split(), ["trunk"])
+
+    def test_publish_to_another_remote(self):
+        other = os.path.join(self.tmp, "other.git")
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", other)
+        git(self.host, "remote", "add", "public", other)
+        result = self.dvm("publish", "public")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git(other, "rev-parse", "main"), git(self.host, "rev-parse", "main"))
+        self.assertEqual(git(self.origin, "for-each-ref", "refs/heads"), "")
+
+    def test_publish_refuses_a_vm_remote_and_a_missing_one(self):
+        result = self.dvm("publish", "devvm")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("VM remote", result.stderr)
+        git(self.host, "remote", "remove", "origin")
+        result = self.dvm("publish")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no remote named origin", result.stderr)
+
+
 class TwoVMs(Sandbox):
     """The host has two VMs of the repository, devvm-a (the sandbox's) and devvm-b, with a branch
     name in common (10-notes, with other changes on each)."""

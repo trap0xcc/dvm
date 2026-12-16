@@ -44,6 +44,14 @@
                          line on stderr saying which and why
   dvm land, l BRANCH   dvm use BRANCH, then land it: for one you have already played. It lands
                          that branch whatever is checked out here, without a pause to look
+  dvm publish, push [REMOTE]
+                       push main (DEVVM_MAIN) to REMOTE (default origin), the same branch name
+                         there: what has landed, out to the public host. Never forced, only
+                         that branch (no tags, no other branches, no devvm remote). It
+                         fetches first and refuses when the remote's branch is not an
+                         ancestor of main (someone else pushed, or history was rewritten:
+                         look at it); with nothing new it says so; otherwise it lists the
+                         commits (count first, the newest 20) and pushes, without asking
   dvm ss, screenshots [ARGS]
                        (also shots) pick recent screenshots and copy them to the VM (dvm shots -h)
   dvm allow            the network access the VM asked for: reads its request file over ssh,
@@ -561,6 +569,41 @@ def push_others(target):
         print(line, file=sys.stderr)
 
 
+# Publish main to a public remote (origin, or the one named): a plain push of that one branch, after
+# a fetch shows the remote's branch is an ancestor of it. Not one of the VM remotes.
+def publish(args):
+    if len(args) > 1:
+        die("usage: dvm publish [REMOTE]")
+    remote = args[0] if args else "origin"
+    if remote == "devvm" or remote.startswith("devvm-"):
+        die("%s is a VM remote: dvm land writes to those, not dvm publish" % remote)
+    if remote not in git("remote").splitlines():
+        die("no remote named %s (git remote add %s URL)" % (remote, remote))
+    if not git_ok("rev-parse", "-q", "--verify", "refs/heads/" + main_branch):
+        die("no local branch %s to publish" % main_branch)
+    if not git_ok("fetch", "-q", remote):
+        die("cannot fetch from %s; nothing pushed" % remote)
+    ref = "refs/remotes/%s/%s" % (remote, main_branch)
+    there = git_ok("rev-parse", "-q", "--verify", ref)
+    if there:
+        if not git_ok("merge-base", "--is-ancestor", ref, main_branch):
+            die("%s/%s is not an ancestor of %s: someone else pushed, or history was rewritten. "
+                "Nothing pushed; look at it." % (remote, main_branch, main_branch))
+        if git("rev-parse", ref) == git("rev-parse", main_branch):
+            print("nothing to push: %s is at %s/%s" % (main_branch, remote, main_branch))
+            return
+    span = ref + ".." + main_branch if there else main_branch
+    shown_max = 20
+    lines = git("log", "--oneline", "--no-decorate", span).splitlines()
+    print("%d commit%s to push to %s/%s:" % (len(lines), "" if len(lines) == 1 else "s", remote, main_branch))
+    for line in lines[:shown_max]:
+        print("  " + line)
+    if len(lines) > shown_max:
+        print("  ... and %d more" % (len(lines) - shown_max))
+    sys.stdout.flush()
+    run(["git", "push", remote, "refs/heads/%s:refs/heads/%s" % (main_branch, main_branch)], capture=False)
+
+
 SHOTS_HELP = """dvm shots              list the newest screenshots, then ask which to send
 dvm shots 1 3-5        send numbers 1, 3, 4 and 5 without asking (1 is the newest)
 dvm shots -n 30        list 30 instead of 12
@@ -810,6 +853,7 @@ def commands():
         ("diff", ("d",), diff_branch),
         ("use", ("u",), use),
         ("land", ("l",), land),
+        ("publish", ("push",), publish),
         ("reuse", ("r",), lambda args: reuse()),
         ("next", ("n",), lambda args: next_branch()),
         ("screenshots", ("ss", "shots"), shots),

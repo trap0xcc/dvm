@@ -63,6 +63,7 @@ start of its name when only one command starts that way (`dvm sh` is
 | `dvm reuse` | `dvm use` again, for the VM's newer copy |
 | `dvm land` | Land the branch checked out here, to its VM |
 | `dvm land BRANCH` | `dvm use BRANCH`, then land it |
+| `dvm publish [REMOTE]` | Push `main` to `origin` (alias `push`) |
 | `dvm ss` | Copy recent screenshots to the VM |
 | `dvm allow` | Grant the network access the VM asked for |
 | `dvm disallow` | Remove access granted to the VM |
@@ -89,6 +90,16 @@ no other remote.
 remotes.
 `dvm ss` and `dvm allow` go to one VM: the recorded one, or the only remote;
 with several and none recorded they ask for `dvm use` first or `DEVVM_REMOTE`.
+
+**Publishing.** `dvm publish` (or `dvm push`) pushes `main` (`DEVVM_MAIN`) to
+`origin`, or to the remote named as its argument, under the same branch name;
+a branch `origin` lacks is created. It never forces, pushes only that branch
+(no tags, no other branches), and refuses a `devvm*` remote. It fetches first
+and refuses, changing nothing, when the remote's branch is not an ancestor of
+`main` (someone else pushed, or history was rewritten: look at it). When
+`main` is already there it says nothing to push; otherwise it lists the
+commits (the count, then up to 20, then `... and N more`) and pushes without
+asking.
 
 **Network requests.** The VM asks for a host by adding a line
 `HOST<TAB>reason` to its request file (`/tmp/devvm-allow-requests`).
