@@ -77,7 +77,14 @@ names stay bare). A branch is found across the remotes. When a name or number
 is on more than one, dvm lists them as `remote/branch` and stops; name one
 (`dvm use devvm-portals/10`). `dvm use` records the remote it took the branch
 from (`git config dvm.remote`, next to `dvm.branch`), and `reuse`, `land` and
-the `(old)` mark use it: `land` pushes `rebase-target` to that VM only.
+the `(old)` mark use it: `land` pushes `rebase-target` to that VM first.
+Then it pushes it to every other `devvm*` remote too (each VM's hook rebases
+its own branches onto it), with a plain push, never forced. A remote already
+at or ahead of the landed commit is passed over quietly. One whose
+`rebase-target` is not an ancestor of it (work not landed there yet), or that
+cannot be reached, is skipped with one line on stderr naming it and why; the
+landing has happened, so dvm still exits 0. With `DEVVM_REMOTE` set, there is
+no other remote.
 `dvm next` takes the lowest number of all, and stops on a tie between
 remotes.
 `dvm ss` and `dvm allow` go to one VM: the recorded one, or the only remote;

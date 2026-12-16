@@ -350,16 +350,61 @@ class TwoVMs(Sandbox):
         self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
         self.assertIn("the other VM's page", self.dvm("show", "devvm-b/10").stdout)
 
-    def test_land_goes_to_the_recorded_remote_only(self):
+    def test_land_pushes_the_base_to_every_remote(self):
+        result = self.dvm("land", "40")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = git(self.host, "rev-parse", "HEAD")
+        self.assertEqual(git(self.vm_b, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.host, "rev-parse", "main"), landed)
+        self.assertIn("rebase-target pushed to devvm-b, devvm-a", result.stdout)
+        self.assertNotIn("not pushed", result.stderr)
+
+    def test_land_skips_a_remote_that_has_diverged(self):
+        git(self.vm_a, "checkout", "-q", "--detach", "main")
+        git(self.vm_a, "branch", "-f", "rebase-target", "main")
+        git(self.vm_a, "checkout", "-q", "rebase-target")
+        commit(self.vm_a, "a: work not landed")
         a_before = git(self.vm_a, "rev-parse", "rebase-target")
-        b_before = git(self.vm_b, "rev-parse", "rebase-target")
         result = self.dvm("land", "40")
         self.assertEqual(result.returncode, 0, result.stderr)
         landed = git(self.host, "rev-parse", "HEAD")
         self.assertEqual(git(self.vm_b, "rev-parse", "rebase-target"), landed)
         self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), a_before)
-        self.assertNotEqual(landed, b_before)
         self.assertEqual(git(self.host, "rev-parse", "main"), landed)
+        self.assertIn("devvm-a: not pushed (rebase-target is not an ancestor", result.stderr)
+        self.assertNotIn("devvm-a", result.stdout)
+
+    def test_land_passes_over_a_remote_that_is_ahead_quietly(self):
+        self.dvm("use", "40")
+        landed = git(self.host, "rev-parse", "HEAD")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # landing again from the landed state: both remotes already have it
+        again = self.dvm("land")
+        self.assertNotIn("not pushed", again.stderr)
+        self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), git(self.host, "rev-parse", "main"))
+        self.assertTrue(landed)
+
+    def test_land_goes_on_when_a_remote_is_unreachable(self):
+        self.dvm("use", "40")
+        git(self.host, "remote", "set-url", "devvm-a", os.path.join(self.tmp, "gone"))
+        a_before = git(self.vm_a, "rev-parse", "rebase-target")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = git(self.host, "rev-parse", "HEAD")
+        self.assertEqual(git(self.vm_b, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.host, "rev-parse", "main"), landed)
+        self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), a_before)
+        self.assertIn("devvm-a: not pushed", result.stderr)
+
+    def test_devvm_remote_lands_to_that_one_only(self):
+        a_before = git(self.vm_a, "rev-parse", "rebase-target")
+        result = self.dvm("land", "40", DEVVM_REMOTE="devvm-b")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), a_before)
+        self.assertEqual(git(self.vm_b, "rev-parse", "rebase-target"), git(self.host, "rev-parse", "HEAD"))
+        self.assertNotIn("not pushed", result.stderr)
 
     def test_land_needs_the_recorded_remote(self):
         self.dvm("use", "devvm-a/30")

@@ -38,7 +38,10 @@
                          copy of it (the "(old)" in dvm ls)
   dvm land, l          after reviewing, on rebase-target: rebase it onto main
                          (re-signing each commit), push it as rebase-target to the VM the
-                         branch came from (and only that one), and move main up to it
+                         branch came from, and move main up to it; then push it to every
+                         other VM remote too, without force: one whose rebase-target is not
+                         behind what landed (or that cannot be reached) is skipped, with a
+                         line on stderr saying which and why
   dvm land, l BRANCH   dvm use BRANCH, then land it: for one you have already played. It lands
                          that branch whatever is checked out here, without a pause to look
   dvm ss, screenshots [ARGS]
@@ -60,8 +63,8 @@ start that fits more than one command is refused, and says which.
 
 Remotes: a repository can have several VMs, each a git remote named devvm or devvm-NAME
 (devvm-auras, devvm-portals). dvm reads every one of them. DEVVM_REMOTE, when set, means exactly
-that one remote instead. What goes to a VM (dvm land, dvm ss, dvm allow) goes to the one dvm use
-last recorded, or to the only remote there is; with several and none recorded it asks you to run
+that one remote instead. What goes to a VM (dvm ss, dvm allow, and dvm land's first push) goes to the
+one dvm use last recorded, or to the only remote there is; dvm land then also writes to the rest; with several and none recorded it asks you to run
 dvm use first, or set DEVVM_REMOTE.
 
 Settings, from the environment:
@@ -522,8 +525,40 @@ def land(args=()):
     if git_config("dvm.branch") is None:
         die("nothing checked out with dvm use yet")
     run(["git", "rebase", "-f", main_branch], capture=False)
-    run(["git", "push", target_remote(), "HEAD:" + base], capture=False)
+    target = target_remote()
+    run(["git", "push", target, "HEAD:" + base], capture=False)
     run(["git", "push", ".", "HEAD:" + main_branch], capture=False)
+    push_others(target)
+
+
+# After a landing: rebase-target to every other VM remote too (each VM's hook rebases its branches
+# onto it). A plain push, never forced: a remote whose rebase-target is not an ancestor of what
+# landed (its own work, not landed there yet) is left alone, as is one that cannot be reached. The
+# landing has happened, so none of that fails dvm: each skipped remote gets a line on stderr.
+def push_others(target):
+    pushed, skipped = [target], []
+    for r in remotes():
+        if r == target:
+            continue
+        if not git_ok("fetch", "-q", r):
+            skipped.append("%s: not pushed (cannot fetch from it)" % r)
+            continue
+        ref = "%s/%s" % (r, base)
+        if git_ok("rev-parse", "-q", "--verify", ref):
+            if git_ok("merge-base", "--is-ancestor", "HEAD", ref):
+                continue  # already there, or ahead
+            if not git_ok("merge-base", "--is-ancestor", ref, "HEAD"):
+                skipped.append("%s: not pushed (%s is not an ancestor of the landed commit; fetch and look)"
+                               % (r, base))
+                continue
+        if git_ok("push", "-q", r, "HEAD:" + base):
+            pushed.append(r)
+        else:
+            skipped.append("%s: not pushed (the push failed)" % r)
+    if len(remotes()) > 1:
+        print("%s pushed to %s" % (base, ", ".join(pushed)))
+    for line in skipped:
+        print(line, file=sys.stderr)
 
 
 SHOTS_HELP = """dvm shots              list the newest screenshots, then ask which to send
