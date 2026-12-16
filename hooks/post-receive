@@ -10,7 +10,9 @@
 # that conflicts is aborted and left for a person; a branch checked out in a working copy is
 # left alone (git would refuse it anyway), except in a clean worktree under .claude/worktrees
 # (where the VM's work happens): there it is rebased in place, and once landed the worktree is
-# removed with the branch. Nothing here runs the tests.
+# removed with the branch. A wip- branch is never touched (not rebased, not deleted): it is
+# unfinished work an agent may be rewriting, and a rebase underneath it breaks that work. Nothing
+# here runs the tests.
 #
 # It works in a worktree of its own under the git directory, never in the working copy. What it
 # did goes to the pusher (as "remote:" lines) and to auto-rebase.log in the git directory.
@@ -90,6 +92,13 @@ def main():
 
     names = [n for n in (g("for-each-ref", "--format=%(refname:short)", "refs/heads") or "").splitlines() if n != BASE]
 
+    # Unfinished work, left exactly where it is: even a rebase of a branch stacked on one would move
+    # it (--update-refs), so its tip is put back after the rebases.
+    wip = {n: g("rev-parse", "refs/heads/" + n) for n in names if n.startswith("wip-")}
+    names = [n for n in names if n not in wip]
+    for name in wip:
+        say("%s: wip, left alone" % name)
+
     def is_ancestor(a, b):
         return g("merge-base", "--is-ancestor", a, b) is not None
 
@@ -126,6 +135,10 @@ def main():
 
         if not wt:
             g("checkout", "-q", "--detach", BASE, cwd=tmp)
+
+    for name, sha in wip.items():
+        if sha and g("rev-parse", "refs/heads/" + name) != sha:
+            g("update-ref", "refs/heads/" + name, sha)
 
     # A branch that had commits, every one of them now in the base by its change, has landed.
     # Counted by change, not by commit: a landing re-signs the commits, and a landed branch in the

@@ -162,6 +162,56 @@ class Hook(unittest.TestCase):
         self.assertFalse(os.path.exists(wt))
         self.assertEqual(git(self.repo, "branch", "--list", "80-w"), "")
 
+    def test_a_wip_branch_is_not_rebased(self):
+        self.branch("wip-a", "a: change")
+        self.move_base()
+        before = self.tip("wip-a")
+        out = self.run_hook()
+        self.assertIn("wip-a: wip, left alone\n", out)
+        self.assertNotIn("wip-a: rebased", out)
+        self.assertEqual(self.tip("wip-a"), before)
+
+    def test_a_landed_wip_branch_is_not_deleted(self):
+        self.branch("wip-c", "c: change")
+        git(self.repo, "checkout", "-q", "rebase-target")
+        git(self.repo, "cherry-pick", "-x", "wip-c")
+        git(self.repo, "checkout", "-q", "--detach", self.old)
+        before = self.tip("wip-c")
+        out = self.run_hook()
+        self.assertNotIn("landed", out)
+        self.assertEqual(self.tip("wip-c"), before)
+
+    def test_a_wip_branch_contained_in_the_base_is_not_deleted(self):
+        self.branch("wip-c", "c: change")
+        git(self.repo, "checkout", "-q", "rebase-target")
+        git(self.repo, "merge", "-q", "--ff-only", "wip-c")
+        git(self.repo, "checkout", "-q", "--detach", self.old)
+        before = self.tip("wip-c")
+        out = self.run_hook()
+        self.assertNotIn("landed", out)
+        self.assertEqual(self.tip("wip-c"), before)
+
+    def test_a_wip_worktree_under_claude_is_left_alone(self):
+        self.branch("wip-z", "z: change")
+        wt = os.path.join(self.repo, ".claude", "worktrees", "wip-z")
+        git(self.repo, "worktree", "add", "-q", wt, "wip-z")
+        self.move_base()
+        before = self.tip("wip-z")
+        out = self.run_hook()
+        self.assertNotIn("wip-z: rebased", out)
+        self.assertEqual(self.tip("wip-z"), before)
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), before)
+
+    def test_a_branch_stacked_on_a_wip_branch_does_not_move_it(self):
+        self.branch("wip-a", "a: change")
+        self.branch("20-b", "b: change", start="wip-a")
+        self.move_base()
+        before = self.tip("wip-a")
+        out = self.run_hook()
+        self.assertIn("20-b: rebased\n", out)
+        self.assertTrue(self.is_ancestor("rebase-target", "20-b"))
+        self.assertEqual(self.tip("wip-a"), before)
+
     def test_a_detached_clean_working_copy_follows_the_base(self):
         self.move_base()
         out = self.run_hook()

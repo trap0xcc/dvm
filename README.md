@@ -17,7 +17,7 @@ and a git hook that keeps the VM's branches rebased.
   `rebase-target` and moves `main` up to it.
 - **The hook** on the VM's repository sees `rebase-target` move and rebases
   every other branch onto it. A branch whose changes have all landed is deleted,
-  along with its worktree.
+  along with its worktree. `wip-` branches are left alone.
 
 ## Install
 
@@ -170,6 +170,9 @@ landed), for example
 - A branch checked out in a working copy is left alone. A clean worktree under
   `.claude/worktrees` is rebased in place.
 - A branch whose every change has landed is deleted, with its worktree.
+- A `wip-` branch is never rebased or deleted, even when `rebase-target`
+  contains it, nor moved by the rebase of a branch built on it: an agent may be
+  rewriting it in a worktree.
 
 It works in a worktree of its own under the git directory and never runs the
 tests. What it did goes to the pusher as `remote:` lines and to

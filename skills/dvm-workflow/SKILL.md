@@ -25,6 +25,8 @@ what they are shown.
   rebases every other branch onto it, deletes branches that have landed (with
   their worktree) and leaves alone any branch that is checked out in a
   working copy, has a dirty worktree, or conflicts ("left for a person").
+  It never rebases or deletes a `wip-` branch: keep those up to date
+  yourself, and delete one whose work has landed.
 - **The host** commands: `dvm ls` (graph of every `devvm*` remote), `dvm use
   N` (make the host's `rebase-target` that branch, rebased on its `main`),
   `dvm land` (re-sign, push as the VM's `rebase-target`, move `main`;
@@ -36,8 +38,10 @@ what they are shown.
 ## Branch lifecycle
 
 1. Start every piece of work as `wip-<name>` from `rebase-target`, in its own
-   worktree under `.claude/worktrees/<name>` (the hook only handles
-   worktrees there; one made elsewhere is "checked out, left alone" forever).
+   worktree under `.claude/worktrees/<name>`. The hook never rebases or
+   deletes a `wip-` branch, so a landing does not move it under you; for a
+   numbered branch it only handles worktrees there (one made elsewhere is
+   "checked out, left alone" forever).
 2. While it is wip: commit freely. Do not run the full test suite after every
    edit or commit; it costs minutes. Run only what shows your change works.
 3. When the work is complete, run the full checks ONCE, in parallel (separate
