@@ -581,7 +581,10 @@ def publish(args):
         die("no remote named %s (git remote add %s URL)" % (remote, remote))
     if not git_ok("rev-parse", "-q", "--verify", "refs/heads/" + main_branch):
         die("no local branch %s to publish" % main_branch)
-    if not git_ok("fetch", "-q", remote):
+    # Not git_ok: its output is discarded, and a prompt (an ssh key to touch, a passphrase, a host to
+    # confirm) would look like a hang. Let git say what it is doing.
+    print("fetching %s ..." % remote, flush=True)
+    if run(["git", "fetch", remote], check=False, capture=False).returncode:
         die("cannot fetch from %s; nothing pushed" % remote)
     ref = "refs/remotes/%s/%s" % (remote, main_branch)
     there = git_ok("rev-parse", "-q", "--verify", ref)
