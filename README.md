@@ -30,8 +30,10 @@ make -C ~/src/dvm install          # links dvm into ~/.local/bin
 
 `make uninstall` removes that link (and only a link to this checkout).
 
-In each project checkout, add the VM's repository as a remote named `devvm`
-(or set `DEVVM_REMOTE`).
+In each project checkout, add the VM's repository as a remote named `devvm`.
+With several VMs for one repository, name them `devvm-auras`, `devvm-portals`
+and so on: dvm reads every remote named `devvm` or starting with `devvm-`
+(or set `DEVVM_REMOTE` to use exactly one).
 
 On the VM, install the hook in each repository the host pushes to. The path is
 absolute: the hook lives in a checkout of this repository, outside the
@@ -52,14 +54,14 @@ start of its name when only one command starts that way (`dvm sh` is
 
 | Command | What it does |
 |---|---|
-| `dvm ls` | The branches as a graph, from `main` up |
-| `dvm ls -l` | The branches in review order, with what is new |
+| `dvm ls` | The branches of every VM as a graph, from `main` up |
+| `dvm ls -l` | The branches in review order, per VM, with what is new |
 | `dvm show [BRANCH]` | A branch's commits, each with its diff |
 | `dvm diff [BRANCH]` | A branch's changes as one diff |
 | `dvm use BRANCH` | Check a branch out here to review |
 | `dvm next` | `dvm use` on the next branch to land |
 | `dvm reuse` | `dvm use` again, for the VM's newer copy |
-| `dvm land` | Land the branch checked out here |
+| `dvm land` | Land the branch checked out here, to its VM |
 | `dvm land BRANCH` | `dvm use BRANCH`, then land it |
 | `dvm ss` | Copy recent screenshots to the VM |
 | `dvm allow` | Grant the network access the VM asked for |
@@ -68,6 +70,18 @@ start of its name when only one command starts that way (`dvm sh` is
 A branch is named by its whole name, its number or any part of it
 (`dvm use 10`, `dvm show notes`). `show` and `diff` take `--stat` and
 `-- PATH...`.
+
+**Several VMs.** Every `devvm*` remote is fetched, and `dvm ls` draws one graph
+of all their branches, each ref with its remote's name (with one remote the
+names stay bare). A branch is found across the remotes. When a name or number
+is on more than one, dvm lists them as `remote/branch` and stops; name one
+(`dvm use devvm-portals/10`). `dvm use` records the remote it took the branch
+from (`git config dvm.remote`, next to `dvm.branch`), and `reuse`, `land` and
+the `(old)` mark use it: `land` pushes `rebase-target` to that VM only.
+`dvm next` takes the lowest number of all, and stops on a tie between
+remotes.
+`dvm ss` and `dvm allow` go to one VM: the recorded one, or the only remote;
+with several and none recorded they ask for `dvm use` first or `DEVVM_REMOTE`.
 
 **Network requests.** The VM asks for a host by adding a line
 `HOST<TAB>reason` to its request file (`/tmp/devvm-allow-requests`).
@@ -80,16 +94,17 @@ Read from the environment (a project's `.envrc` can set them):
 
 | Variable | Default |
 |---|---|
-| `DEVVM_REMOTE` | `devvm` |
+| `DEVVM_REMOTE` | every `devvm`, `devvm-*` remote |
 | `DEVVM_BASE` | `rebase-target` |
 | `DEVVM_MAIN` | `main` |
 | `DEVVM_USE_CMD` | none |
-| `DEVVM_SSH` | the host of the remote's URL |
+| `DEVVM_SSH` | the host of the VM remote's URL |
 | `DEVVM_ALLOW_FILE` | `/tmp/devvm-allow-requests` |
 | `SHOTS_DIR` | `~/Pictures/screenshots` |
 | `SHOTS_DEST` | the VM, `:/tmp/` |
 | `SHOTS_MAX` | `10` |
 
+`DEVVM_REMOTE`, when set, means exactly that one remote.
 `DEVVM_USE_CMD` runs after `dvm use`, for example
 `export DEVVM_USE_CMD='make install'`. A repository whose branch is still
 `master` sets `DEVVM_MAIN=master`.

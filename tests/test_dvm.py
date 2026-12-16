@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import unittest
 
@@ -283,6 +284,149 @@ class Land(Sandbox):
         result = self.dvm("land")
         self.assertEqual(result.returncode, 1)
         self.assertIn("nothing checked out with dvm use yet", result.stderr)
+
+
+class TwoVMs(Sandbox):
+    """The host has two VMs of the repository, devvm-a (the sandbox's) and devvm-b, with a branch
+    name in common (10-notes, with other changes on each)."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.host, "remote", "rename", "devvm", "devvm-a")
+        git(self.host, "branch", "rebase-target", "main")
+        self.vm_a = self.vm
+        self.vm_b = os.path.join(self.tmp, "vm-b")
+        shutil.copytree(self.vm_a, self.vm_b)
+        for name in ("10-notes", "20-more", "30-solo", "1.1.x"):
+            git(self.vm_b, "branch", "-D", name)
+        git(self.vm_b, "checkout", "-q", "-b", "10-notes", "main")
+        commit(self.vm_b, "notes: the other VM's page")
+        git(self.vm_b, "checkout", "-q", "-b", "40-other", "main")
+        commit(self.vm_b, "other: only on b")
+        git(self.vm_b, "checkout", "-q", "--detach", "rebase-target")
+        git(self.host, "remote", "add", "devvm-b", self.vm_b)
+        git(self.host, "remote", "add", "origin", self.vm_b)  # not a VM: ignored
+
+    def test_the_graph_shows_both(self):
+        out = self.dvm("ls").stdout
+        for ref in ("devvm-a/10-notes", "devvm-a/30-solo", "devvm-b/10-notes", "devvm-b/40-other", "devvm-a/rebase-target",
+                    "devvm-b/rebase-target"):
+            self.assertIn(ref, out)
+        self.assertNotIn("origin/", out)
+
+    def test_the_long_list_names_each_remote(self):
+        out = self.dvm("ls", "-l").stdout
+        self.assertLess(out.index("devvm-a:"), out.index("30-solo"))
+        self.assertLess(out.index("30-solo"), out.index("devvm-b:"))
+        self.assertLess(out.index("devvm-b:"), out.index("40-other"))
+        self.assertIn("other: only on b", out)
+
+    def test_use_finds_the_one_remote_that_has_it(self):
+        result = self.dvm("use", "40")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("branch: devvm-b/40-other", result.stderr)
+        self.assertEqual(git(self.host, "config", "dvm.branch"), "40-other")
+        self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-b")
+        self.dvm("use", "solo")
+        self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-a")
+
+    def test_a_clash_lists_the_candidates(self):
+        for want in ("10", "10-notes", "notes"):
+            result = self.dvm("use", want)
+            self.assertEqual(result.returncode, 1, want)
+            self.assertIn("  devvm-a/10-notes", result.stderr)
+            self.assertIn("  devvm-b/10-notes", result.stderr)
+        self.assertEqual(git(self.host, "branch", "--show-current"), "main")
+        self.assertEqual(self.dvm("show", "10").returncode, 1)
+        self.assertEqual(self.dvm("diff", "10").returncode, 1)
+
+    def test_remote_and_branch_picks_one(self):
+        for want in ("devvm-b/10-notes", "devvm-b/10"):
+            result = self.dvm("use", want)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-b")
+            self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: the other VM's page")
+        self.dvm("use", "devvm-a/10")
+        self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
+        self.assertIn("the other VM's page", self.dvm("show", "devvm-b/10").stdout)
+
+    def test_land_goes_to_the_recorded_remote_only(self):
+        a_before = git(self.vm_a, "rev-parse", "rebase-target")
+        b_before = git(self.vm_b, "rev-parse", "rebase-target")
+        result = self.dvm("land", "40")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = git(self.host, "rev-parse", "HEAD")
+        self.assertEqual(git(self.vm_b, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.vm_a, "rev-parse", "rebase-target"), a_before)
+        self.assertNotEqual(landed, b_before)
+        self.assertEqual(git(self.host, "rev-parse", "main"), landed)
+
+    def test_land_needs_the_recorded_remote(self):
+        self.dvm("use", "devvm-a/30")
+        git(self.host, "config", "--unset", "dvm.remote")
+        result = self.dvm("land")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("run dvm use first", result.stderr)
+
+    def test_next_takes_the_lowest_number_of_all(self):
+        result = self.dvm("next")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("  devvm-a/10-notes", result.stderr)
+        self.assertIn("  devvm-b/10-notes", result.stderr)
+        git(self.vm_b, "branch", "-D", "10-notes")
+        self.assertEqual(self.dvm("next").returncode, 0)
+        self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-a")
+        git(self.vm_a, "branch", "-D", "20-more")
+        git(self.vm_a, "branch", "-D", "10-notes")
+        self.dvm("next")
+        self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-a")  # 30-solo
+        git(self.vm_a, "branch", "-D", "30-solo")
+        self.dvm("next")
+        self.assertEqual(git(self.host, "config", "dvm.remote"), "devvm-b")
+
+    def test_reuse_and_old_follow_the_recorded_remote(self):
+        self.dvm("use", "40")
+        self.assertIn("* 40-other", self.dvm("ls", "-l").stdout)
+        self.assertNotIn("(old)", self.dvm("ls", "-l").stdout)
+        git(self.vm_b, "checkout", "-q", "40-other")
+        commit(self.vm_b, "other: a newer change", "other2.txt")
+        git(self.vm_b, "checkout", "-q", "--detach", "rebase-target")
+        self.assertIn("(old)", self.dvm("ls", "-l").stdout)
+        self.assertEqual(self.dvm("reuse").returncode, 0)
+        self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "other: a newer change")
+
+    def test_a_vm_command_needs_one_vm(self):
+        shots = os.path.join(self.tmp, "shots")
+        os.mkdir(shots)
+        open(os.path.join(shots, "a.png"), "w").close()
+        for result in (self.dvm("ss", "1", SHOTS_DIR=shots), self.dvm("allow")):
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("run dvm use first, or set DEVVM_REMOTE", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+        self.dvm("use", "40")  # recorded: devvm-b
+        git(self.host, "remote", "set-url", "devvm-b", "bvm:/srv/repo")
+        self.dvm("allow", DEVVM_ALLOW_FILE=os.path.join(self.tmp, "none"))
+        self.assertEqual(self.calls()[0], "ssh bvm")
+
+    def test_devvm_remote_means_exactly_that_one(self):
+        out = self.dvm("ls", "-l", DEVVM_REMOTE="devvm-b").stdout
+        self.assertIn("10-notes", out)
+        self.assertNotIn("30-solo", out)
+        self.assertNotIn("devvm-b:", out)
+        self.assertNotIn("devvm-b/", self.dvm("ls", DEVVM_REMOTE="devvm-b").stdout.replace("devvm-b/rebase-target", ""))
+        self.assertEqual(self.dvm("use", "10", DEVVM_REMOTE="devvm-b").returncode, 0)
+        self.assertEqual(self.dvm("use", "30", DEVVM_REMOTE="devvm-b").returncode, 1)
+
+    def test_one_remote_reads_as_before(self):
+        git(self.host, "remote", "remove", "devvm-b")
+        out = self.dvm("ls").stdout
+        self.assertIn("10-notes", out)
+        self.assertNotIn("devvm-a/10-notes", out)
+        self.assertNotIn("devvm-a:", self.dvm("ls", "-l").stdout)
+        result = self.dvm("use", "10")
+        self.assertIn("branch: 10-notes", result.stderr)
+        self.assertEqual(self.dvm("land").returncode, 0)
 
 
 class Shots(Sandbox):

@@ -2,8 +2,11 @@
 """Helpers for working with a dev VM's branches of a repo, run from the host checkout.
 
   dvm ls, list, branches, graph, g
-                       the branches as a graph (git log --graph --oneline), from main up
-  dvm ls -l            the list below instead:
+                       the branches as a graph (git log --graph --oneline), from main up; with
+                         several VMs (see Remotes below) one graph of all of them, each ref
+                         with its remote's name
+  dvm ls -l            the list below instead (under each remote's name, when there are
+                         several):
                        the VM's branches in review order (the number they start with), each
                          with its own commits not yet landed; one built on another says so,
                          and one the VM has not rebased since the last landing is red; the one
@@ -19,19 +22,23 @@
                          (with --stat, one summary of the files); without a branch, what
                          dvm use last put here, against main
   -- PATH...           after either: only those files and directories, as in git
-  dvm use, u BRANCH    fetch, and make your local rebase-target the VM's BRANCH (switch to
+  dvm use, u BRANCH    fetch (every remote), and make your local rebase-target the VM's BRANCH (switch to
                          it and reset it there, discarding local changes after asking if
                          there are any), rebase it onto main (so what has landed drops
                          out; on a conflict it stops: wait for the VM to rebase it), and
-                         run DEVVM_USE_CMD, if set
+                         run DEVVM_USE_CMD, if set; it records the branch and the remote it
+                         came from (git config dvm.branch, dvm.remote), which reuse, land and
+                         "(old)" use
   BRANCH               its whole name, its number or any part of it: "dvm use 10",
-                         "dvm show notes"; it says which branch it picked
-  dvm next, n          dvm use on the lowest-numbered branch, the next to land
+                         "dvm show notes"; it says which branch it picked. One that several
+                         remotes have is refused, listing them as remote/branch: name that
+                         one ("dvm use devvm-a/10")
+  dvm next, n          dvm use on the lowest-numbered branch (of all remotes), the next to land
   dvm reuse, r         dvm use again on the branch checked out here, when the VM has a newer
                          copy of it (the "(old)" in dvm ls)
   dvm land, l          after reviewing, on rebase-target: rebase it onto main
-                         (re-signing each commit), push it as the VM's rebase-target, and
-                         move main up to it
+                         (re-signing each commit), push it as rebase-target to the VM the
+                         branch came from (and only that one), and move main up to it
   dvm land, l BRANCH   dvm use BRANCH, then land it: for one you have already played. It lands
                          that branch whatever is checked out here, without a pause to look
   dvm ss, screenshots [ARGS]
@@ -40,7 +47,8 @@
                          and for each host asks, then runs devvm network allow HOST. The
                          VM adds a line "HOST<TAB>reason" to the file; a line that is not a
                          host name is skipped, a host already allowed is not asked about,
-                         and what is read is removed from the VM
+                         and what is read is removed from the VM. Like dvm ss, it goes to
+                         one VM: see Remotes
   dvm disallow [-a]    the inverse: lists the rules added to the VM itself (its own policy
                          file, what devvm network allow wrote; not a rule devvm's built-in
                          policies also give), asks about each, and for a yes runs
@@ -50,8 +58,14 @@ A command can be typed as the start of its name when only one command starts tha
 is dvm show, dvm dif is dvm diff. The short forms above (s, d, l, ss) are always themselves; a
 start that fits more than one command is refused, and says which.
 
+Remotes: a repository can have several VMs, each a git remote named devvm or devvm-NAME
+(devvm-auras, devvm-portals). dvm reads every one of them. DEVVM_REMOTE, when set, means exactly
+that one remote instead. What goes to a VM (dvm land, dvm ss, dvm allow) goes to the one dvm use
+last recorded, or to the only remote there is; with several and none recorded it asks you to run
+dvm use first, or set DEVVM_REMOTE.
+
 Settings, from the environment:
-  DEVVM_REMOTE  the VM's git remote          (default devvm)
+  DEVVM_REMOTE  the one VM remote to use     (default: every devvm and devvm-* remote)
   DEVVM_BASE    the branch merges go into    (default rebase-target)
   DEVVM_MAIN    your branch of what landed   (default main)
   DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
@@ -59,7 +73,7 @@ Settings, from the environment:
   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
   SHOTS_DEST    where they go, as scp sees it (default: the VM, as DEVVM_SSH, then :/tmp/)
   SHOTS_MAX     the most to send in one go   (default 10)
-  DEVVM_SSH     the VM, as ssh sees it       (default: the host of the DEVVM_REMOTE url)
+  DEVVM_SSH     the VM, as ssh sees it       (default: the host of the VM remote's url)
   DEVVM_ALLOW_FILE  the VM's request file    (default /tmp/devvm-allow-requests)
 """
 
@@ -71,7 +85,6 @@ import sys
 import time
 import urllib.parse
 
-remote = os.environ.get("DEVVM_REMOTE", "devvm")
 base = os.environ.get("DEVVM_BASE", "rebase-target")
 main_branch = os.environ.get("DEVVM_MAIN", "main")
 
@@ -106,8 +119,45 @@ def tty():
     return sys.stdout.isatty()
 
 
+_remotes = []
+
+
+# The VM remotes: DEVVM_REMOTE alone when set, else every remote named devvm or devvm-*. With none
+# configured, "devvm", so what is missing is named in the errors.
+def remotes():
+    if not _remotes:
+        found = [os.environ["DEVVM_REMOTE"]] if os.environ.get("DEVVM_REMOTE") else [
+            r for r in git("remote").splitlines() if r == "devvm" or r.startswith("devvm-")]
+        _remotes.extend(found or ["devvm"])
+    return _remotes
+
+
+# A ref "remote/branch" as its two parts.
+def split_ref(ref):
+    for r in remotes():
+        if ref.startswith(r + "/"):
+            return r, ref[len(r) + 1:]
+    die("not a ref of a VM remote: " + ref)
+
+
+# A ref as the person reads it: "remote/branch" only when there are several remotes.
+def shown(ref):
+    return ref if len(remotes()) > 1 else split_ref(ref)[1]
+
+
+# The remote what goes to a VM is sent to: the only one, else the one dvm use recorded.
+def target_remote():
+    if len(remotes()) == 1:
+        return remotes()[0]
+    recorded = git_config("dvm.remote")
+    if not recorded:
+        die("several VM remotes (%s): run dvm use first, or set DEVVM_REMOTE" % ", ".join(remotes()))
+    return recorded
+
+
 def fetch():
-    git("fetch", "-q", "--prune", remote)
+    for r in remotes():
+        git("fetch", "-q", "--prune", r)
 
 
 def page(text):
@@ -137,47 +187,59 @@ def printable(text, limit):
     return "".join(c for c in text[:limit] if c.isprintable())
 
 
-# The VM's branches, by name (so in review order), without the base.
+# The VMs' branches as "remote/branch", by name (so in review order) within each remote, without
+# the base.
 def refs():
-    names = git("for-each-ref", "--format=%(refname:short)", "refs/remotes/%s/" % remote).splitlines()
-    return [r for r in names if r not in (remote, remote + "/HEAD", remote + "/" + base)]
+    found = []
+    for r in remotes():
+        names = git("for-each-ref", "--format=%(refname:short)", "refs/remotes/%s/" % r).splitlines()
+        found += [n for n in names if n not in (r, r + "/HEAD", r + "/" + base)]
+    return found
 
 
 # A branch as the remote's ref, from its whole name, its number ("10"), or any part of its name
-# ("notes"), as long as only one branch matches; it says which it picked.
+# ("notes"), as long as only one branch matches; it says which it picked. "remote/10" or
+# "remote/notes" looks on that remote only.
 def resolve(want):
-    found = []
+    only = None
+    for r in remotes():
+        if want.startswith(r + "/") and want not in refs():
+            only, want = r, want[len(r) + 1:]
+    exact, partial = [], []
     for ref in refs():
-        name = ref[len(remote) + 1:]
-        if name == want:
-            found = [ref]
-            break
-        if (want.isdigit() and name.startswith(want + "-")) or (not want.isdigit() and want in name):
-            found.append(ref)
+        r, name = split_ref(ref)
+        if only and r != only:
+            continue
+        if name == want or ref == want:
+            exact.append(ref)
+        elif (want.isdigit() and name.startswith(want + "-")) or (not want.isdigit() and want in name):
+            partial.append(ref)
+    found = exact or partial
 
     if len(found) != 1:
         if not found:
-            die('no branch on %s matches "%s"' % (remote, want))
+            die('no branch on %s matches "%s"' % (" or ".join(remotes()), want))
         print('"%s" matches more than one branch:' % want, file=sys.stderr)
         for ref in found:
-            print("  " + ref[len(remote) + 1:], file=sys.stderr)
+            print("  " + shown(ref), file=sys.stderr)
         sys.exit(1)
 
-    print("branch: " + found[0][len(remote) + 1:], file=sys.stderr)
+    print("branch: " + shown(found[0]), file=sys.stderr)
     return found[0]
 
 
 # The branches to review: all but the release branches (1.1.x), which only mark a point in them.
 def reviewed():
-    release = re.compile("^%s/[0-9]+\\.[0-9]+\\.x$" % re.escape(remote))
-    return [r for r in refs() if not release.match(r)]
+    release = re.compile("^[0-9]+\\.[0-9]+\\.x$")
+    return [r for r in refs() if not release.match(split_ref(r)[1])]
 
 
-# The nearest other branch `ref` is built on, if any.
+# The nearest other branch `ref` is built on, if any (on its own remote).
 def under(ref):
+    remote = split_ref(ref)[0]
     best, most = "", 0
     for other in reviewed():
-        if other == ref:
+        if other == ref or split_ref(other)[0] != remote:
             continue
         # A branch at the same commit (one just started from it) is not what it is built on:
         # each would be the other's base, and both would list nothing.
@@ -198,6 +260,7 @@ def cherry_added(*args):
 # rebased it onto what has landed (a copy with the same changes but other commits, from before a
 # rebase, is old); before that, the same changes (dvm use rebased them onto main here).
 def latest(ref):
+    remote = split_ref(ref)[0]
     if git_ok("merge-base", "--is-ancestor", main_branch, ref):
         return git("rev-parse", "HEAD") == git("rev-parse", ref)
     return not cherry_added(ref, "HEAD", main_branch) and not cherry_added("HEAD", ref, "%s/%s" % (remote, base))
@@ -214,70 +277,87 @@ def branches():
     if tty():
         yellow, dim, red, green, reset = "\033[33m", "\033[2m", "\033[31m", "\033[1;32m", "\033[0m"
 
-    using = git_config("dvm.branch") or ""
+    using = ""
+    if git_config("dvm.branch") and (len(remotes()) == 1 or git_config("dvm.remote")):
+        using = "%s/%s" % (target_remote(), git_config("dvm.branch"))
 
     # The name column: as wide as the longest name with its marks ("* ", " (on 12)", " (old)").
-    width = max([len(r) - len(remote) - 1 for r in reviewed()] + [0]) + 11
+    width = max([len(split_ref(r)[1]) for r in reviewed()] + [0]) + 11
 
-    for ref in reviewed():
-        name = ref[len(remote) + 1:]
-        color = yellow
-        if not git_ok("merge-base", "--is-ancestor", "%s/%s" % (remote, base), ref):
-            color = red
+    for r in remotes():
+        if len(remotes()) > 1 and any(split_ref(x)[0] == r for x in reviewed()):
+            print(r + ":")
+        for ref in reviewed():
+            if split_ref(ref)[0] == r:
+                branch_rows(ref, using, width, (yellow, dim, red, green, reset))
 
-        below = under(ref)
-        short = below[len(remote) + 1:]
-        label = name
 
-        # What dvm use last put here: the same changes as the VM's branch, or an older copy.
-        older = False
-        if name == using:
-            label = "* " + name
-            if latest(ref):
-                color = green
-            else:
-                older = True
-        if below:
-            label += " (on %s)" % short.split("-")[0]
-        if older:
-            label += " (old)"
+def branch_rows(ref, using, width, colors):
+    yellow, dim, red, green, reset = colors
+    remote, name = split_ref(ref)
+    color = yellow
+    if not git_ok("merge-base", "--is-ancestor", "%s/%s" % (remote, base), ref):
+        color = red
 
-        if below:
-            log = git("log", "--reverse", "--format=%s", "%s..%s" % (below, ref))
+    below = under(ref)
+    short = split_ref(below)[1] if below else ""
+    label = name
+
+    # What dvm use last put here: the same changes as the VM's branch, or an older copy.
+    older = False
+    if ref == using:
+        label = "* " + name
+        if latest(ref):
+            color = green
         else:
-            # Not rebased yet: its commits whose change has not landed (by content).
-            log = git("log", "--reverse", "--cherry-pick", "--right-only", "--format=%s", "%s/%s...%s" % (remote, base, ref))
-        for subject in log.splitlines():
-            padded = label.ljust(width)
-            if label:
-                padded = padded.replace(name, color + name + reset, 1)
-                padded = padded.replace("(on ", dim + "(on ", 1)
-                if below:
-                    padded = padded.replace(")", ")" + reset, 1)
-                padded = padded.replace("(old)", dim + "(old)" + reset, 1)
-            print("%s %s" % (padded, subject))
-            label = ""
+            older = True
+    if below:
+        label += " (on %s)" % short.split("-")[0]
+    if older:
+        label += " (old)"
+
+    if below:
+        log = git("log", "--reverse", "--format=%s", "%s..%s" % (below, ref))
+    else:
+        # Not rebased yet: its commits whose change has not landed (by content).
+        log = git("log", "--reverse", "--cherry-pick", "--right-only", "--format=%s", "%s/%s...%s" % (remote, base, ref))
+    for subject in log.splitlines():
+        padded = label.ljust(width)
+        if label:
+            padded = padded.replace(name, color + name + reset, 1)
+            padded = padded.replace("(on ", dim + "(on ", 1)
+            if below:
+                padded = padded.replace(")", ")" + reset, 1)
+            padded = padded.replace("(old)", dim + "(old)" + reset, 1)
+        print("%s %s" % (padded, subject))
+        label = ""
 
 
-# The branches as a graph (git log --graph): every reviewed branch and the VM's base, down to
-# main (the last commit shown, marked o). Names without the remote's prefix.
+# The branches as a graph (git log --graph): every reviewed branch and each VM's base, down to
+# main (the last commit shown, marked o). Names without the remote's prefix when there is one
+# remote; with several, every ref keeps it.
 def graph():
     fetch()
 
     color = "always" if tty() else "never"
     # Also where you are (HEAD, and your own rebase-target): the VM's base keeps its remote's
     # name to tell the two apart.
+    decorate = []
+    for r in remotes():
+        decorate += ["--decorate-refs=refs/remotes/%s/" % r, "--decorate-refs-exclude=refs/remotes/%s/HEAD" % r]
     log = git(
-        "log", "--graph", "--boundary", "--color=" + color, "--decorate-refs=refs/remotes/%s/" % remote,
+        "log", "--graph", "--boundary", "--color=" + color, *decorate,
         "--decorate-refs=refs/heads/" + main_branch, "--decorate-refs=refs/heads/" + base, "--decorate-refs=HEAD",
-        "--decorate-refs-exclude=refs/remotes/%s/HEAD" % remote, "--format=%C(auto)%h%d %s",
-        *reviewed(), "%s/%s" % (remote, base), "HEAD", base, "--not", main_branch)
-    keep = re.compile("%s/(%s)([^-A-Za-z0-9_.]|$)" % (re.escape(remote), re.escape(base)))
-    lines = []
-    for line in log.splitlines():
-        line = keep.sub(r"@@\1\2", line)
-        line = line.replace(remote + "/", "").replace("@@", remote + "/")
-        lines.append(line)
+        "--format=%C(auto)%h%d %s",
+        *reviewed(), *["%s/%s" % (r, base) for r in remotes()], "HEAD", base, "--not", main_branch)
+    lines = log.splitlines()
+    if len(remotes()) == 1:
+        remote = remotes()[0]
+        keep = re.compile("%s/(%s)([^-A-Za-z0-9_.]|$)" % (re.escape(remote), re.escape(base)))
+        lines = []
+        for line in log.splitlines():
+            line = keep.sub(r"@@\1\2", line)
+            lines.append(line.replace(remote + "/", "").replace("@@", remote + "/"))
     if lines:
         page("\n".join(lines) + "\n")
 
@@ -323,8 +403,8 @@ def show(args):
     ref = resolve(branch)
     below = under(ref)
     if below:
-        print("(on top of %s: only its own commits below)" % below[len(remote) + 1:])
-    page(run(["git", *log, "%s..%s" % (below or "%s/%s" % (remote, base), ref), "--", *paths]).stdout)
+        print("(on top of %s: only its own commits below)" % shown(below))
+    page(run(["git", *log, "%s..%s" % (below or "%s/%s" % (split_ref(ref)[0], base), ref), "--", *paths]).stdout)
 
 
 # A branch's own commits as one change: what they add to where it starts (main for what is
@@ -339,8 +419,8 @@ def diff_branch(args):
         to = resolve(branch)
         start = under(to)
         if start:
-            print("(on top of %s: only its own changes)" % start[len(remote) + 1:], file=sys.stderr)
-        start = start or "%s/%s" % (remote, base)
+            print("(on top of %s: only its own changes)" % shown(start), file=sys.stderr)
+        start = start or "%s/%s" % (split_ref(to)[0], base)
     else:
         checked_out_here()
         start, to = main_branch, "HEAD"
@@ -356,7 +436,7 @@ def use(args):
     fetch()
 
     ref = resolve(args[0])
-    branch = ref[len(remote) + 1:]
+    remote, branch = split_ref(ref)
 
     # A reset throws away local changes: say which, and ask first.
     status = git("status", "--porcelain")
@@ -378,6 +458,7 @@ def use(args):
         print("rebased onto " + main_branch)
 
     git("config", "dvm.branch", branch)
+    git("config", "dvm.remote", remote)
     print(git("log", "-1", "--format=on %s: %%h %%s" % branch))
     command = os.environ.get("DEVVM_USE_CMD")
     if command:
@@ -387,19 +468,26 @@ def use(args):
             sys.exit(result.returncode)
 
 
-# dvm use on the lowest-numbered branch: the next to review and land.
+# dvm use on the lowest-numbered branch: the next to review and land. The same number on two
+# remotes is not decided here.
 def next_branch():
     fetch()
 
     numbered = []
     for ref in reviewed():
-        match = re.match(r"^(\d+)-", ref[len(remote) + 1:])
+        match = re.match(r"^(\d+)-", split_ref(ref)[1])
         if match:
-            numbered.append((int(match.group(1)), ref[len(remote) + 1:]))
+            numbered.append((int(match.group(1)), ref))
     if not numbered:
-        die("no numbered branch on " + remote)
+        die("no numbered branch on " + " or ".join(remotes()))
 
-    use([min(numbered)[1]])
+    lowest = [ref for number, ref in numbered if number == min(numbered)[0]]
+    if len({split_ref(ref)[0] for ref in lowest}) > 1:
+        print("the next branch is on more than one remote:", file=sys.stderr)
+        for ref in lowest:
+            print("  " + ref, file=sys.stderr)
+        sys.exit(1)
+    use([min(lowest)])
 
 
 def reuse():
@@ -407,16 +495,18 @@ def reuse():
     if not branch:
         die("nothing checked out with dvm use yet")
 
+    remote = target_remote()
     fetch()
-    if not git_ok("rev-parse", "-q", "--verify", "%s/%s" % (remote, branch)):
+    ref = "%s/%s" % (remote, branch)
+    if not git_ok("rev-parse", "-q", "--verify", ref):
         die("%s is no longer on %s (landed?)" % (branch, remote))
 
     # The same changes here as on the VM: nothing to do.
-    if latest("%s/%s" % (remote, branch)):
+    if latest(ref):
         print("%s here is already the VM's latest" % branch)
         return
 
-    use([branch])
+    use([ref])
 
 
 def land(args=()):
@@ -432,7 +522,7 @@ def land(args=()):
     if git_config("dvm.branch") is None:
         die("nothing checked out with dvm use yet")
     run(["git", "rebase", "-f", main_branch], capture=False)
-    run(["git", "push", remote, "HEAD:" + base], capture=False)
+    run(["git", "push", target_remote(), "HEAD:" + base], capture=False)
     run(["git", "push", ".", "HEAD:" + main_branch], capture=False)
 
 
@@ -580,13 +670,15 @@ def network_rules(check=False):
     return rules
 
 
-# The VM as ssh sees it: DEVVM_SSH, or the host in the url of the VM remote of the repository dvm
-# is run in (host:path, user@host:path or ssh://user@host/path), which ssh then looks up in its
-# config, where devvm writes each VM's address and key.
+# The VM as ssh sees it: DEVVM_SSH, or the host in the url of the VM remote (the only one, or the
+# one dvm use recorded) of the repository dvm is run in (host:path, user@host:path or
+# ssh://user@host/path), which ssh then looks up in its config, where devvm writes each VM's
+# address and key.
 def vm_target():
     target = os.environ.get("DEVVM_SSH")
     if target:
         return target
+    remote = target_remote()
     url = run(["git", "remote", "get-url", remote], check=False, stderr=subprocess.DEVNULL)
     if url.returncode:
         die("no git remote called %s here (set DEVVM_REMOTE or DEVVM_SSH)" % remote)
