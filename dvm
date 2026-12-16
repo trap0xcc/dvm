@@ -52,6 +52,17 @@
                          ancestor of main (someone else pushed, or history was rewritten:
                          look at it); with nothing new it says so; otherwise it lists the
                          commits (count first, the newest 20) and pushes, without asking
+  dvm outgoing, out [--stat | -p | -s] [REMOTE] [-- PATH...]
+                       what publish would push, and what REMOTE (default origin) has that
+                         main lacks: it fetches (saying so), prints one line ("main is 3
+                         ahead of origin/main, 0 behind", "up to date", or that the remote
+                         has no such branch and publish would create it), then the commits
+                         main would push (newest 20), and, when the remote has some main
+                         lacks, those too, with a note that publish would refuse. With
+                         --stat the files of the push instead of its commits, with -p (or
+                         --diff) its changes as one diff, with -s (or --show) each commit in
+                         full with its diff; PATH... limits them. Writes nothing (the fetch
+                         only updates remote-tracking refs); not a devvm remote
   dvm ss, screenshots [ARGS]
                        (also shots) pick recent screenshots and copy them to the VM (dvm shots -h)
   dvm allow            the network access the VM asked for: reads its request file over ssh,
@@ -569,42 +580,117 @@ def push_others(target):
         print(line, file=sys.stderr)
 
 
-# Publish main to a public remote (origin, or the one named): a plain push of that one branch, after
-# a fetch shows the remote's branch is an ancestor of it. Not one of the VM remotes.
-def publish(args):
-    if len(args) > 1:
-        die("usage: dvm publish [REMOTE]")
-    remote = args[0] if args else "origin"
+# The public remote (origin, or the one named) that publish and outgoing work with: not one of the
+# VM remotes, and one that exists.
+def public_remote(name):
+    remote = name or "origin"
     if remote == "devvm" or remote.startswith("devvm-"):
         die("%s is a VM remote: dvm land writes to those, not dvm publish" % remote)
     if remote not in git("remote").splitlines():
         die("no remote named %s (git remote add %s URL)" % (remote, remote))
     if not git_ok("rev-parse", "-q", "--verify", "refs/heads/" + main_branch):
         die("no local branch %s to publish" % main_branch)
+    return remote
+
+
+# Fetch the remote, saying so, and return main's counterpart there: its remote-tracking ref, or None
+# when the remote has no such branch.
+def fetch_public(remote, after):
     # Not git_ok: its output is discarded, and a prompt (an ssh key to touch, a passphrase, a host to
     # confirm) would look like a hang. Let git say what it is doing.
     print("fetching %s ..." % remote, flush=True)
     if run(["git", "fetch", remote], check=False, capture=False).returncode:
-        die("cannot fetch from %s; nothing pushed" % remote)
+        die("cannot fetch from %s; %s" % (remote, after))
     ref = "refs/remotes/%s/%s" % (remote, main_branch)
-    there = git_ok("rev-parse", "-q", "--verify", ref)
-    if there:
+    return ref if git_ok("rev-parse", "-q", "--verify", ref) else None
+
+
+# The commits on one side of two refs, newest first, as "hash subject" lines.
+def oneline(span):
+    return git("log", "--oneline", "--no-decorate", span).splitlines()
+
+
+def list_commits(lines, shown_max=20):
+    for line in lines[:shown_max]:
+        print("  " + line)
+    if len(lines) > shown_max:
+        print("  ... and %d more" % (len(lines) - shown_max))
+
+
+def plural(count, noun):
+    return "%d %s%s" % (count, noun, "" if count == 1 else "s")
+
+
+# Publish main to a public remote (origin, or the one named): a plain push of that one branch, after
+# a fetch shows the remote's branch is an ancestor of it. Not one of the VM remotes.
+def publish(args):
+    if len(args) > 1:
+        die("usage: dvm publish [REMOTE]")
+    remote = public_remote(args[0] if args else None)
+    ref = fetch_public(remote, "nothing pushed")
+    if ref:
         if not git_ok("merge-base", "--is-ancestor", ref, main_branch):
             die("%s/%s is not an ancestor of %s: someone else pushed, or history was rewritten. "
                 "Nothing pushed; look at it." % (remote, main_branch, main_branch))
         if git("rev-parse", ref) == git("rev-parse", main_branch):
             print("nothing to push: %s is at %s/%s" % (main_branch, remote, main_branch))
             return
-    span = ref + ".." + main_branch if there else main_branch
-    shown_max = 20
-    lines = git("log", "--oneline", "--no-decorate", span).splitlines()
-    print("%d commit%s to push to %s/%s:" % (len(lines), "" if len(lines) == 1 else "s", remote, main_branch))
-    for line in lines[:shown_max]:
-        print("  " + line)
-    if len(lines) > shown_max:
-        print("  ... and %d more" % (len(lines) - shown_max))
+    lines = oneline(ref + ".." + main_branch if ref else main_branch)
+    print("%s to push to %s/%s:" % (plural(len(lines), "commit"), remote, main_branch))
+    list_commits(lines)
     sys.stdout.flush()
     run(["git", "push", remote, "refs/heads/%s:refs/heads/%s" % (main_branch, main_branch)], capture=False)
+
+
+# What publish would push, and what the remote has that main lacks. Writes nothing: the fetch only
+# updates remote-tracking refs.
+def outgoing(args):
+    usage = "usage: dvm outgoing [--stat | -p | -s] [REMOTE] [-- PATH...]"
+    detail, name, paths, args = None, None, [], list(args)
+    while args:
+        arg = args.pop(0)
+        if arg == "--":
+            paths = args
+            break
+        elif arg == "--stat":
+            detail = "--stat"
+        elif arg in ("-p", "--diff"):
+            detail = "diff"
+        elif arg in ("-s", "--show"):
+            detail = "show"
+        elif arg.startswith("-") or name:
+            die(usage)
+        else:
+            name = arg
+    remote = public_remote(name)
+    ref = fetch_public(remote, "nothing to compare")
+    there = "%s/%s" % (remote, main_branch)
+    ahead = oneline(ref + ".." + main_branch if ref else main_branch)
+    behind = oneline(main_branch + ".." + ref) if ref else []
+    if not ref:
+        print("%s has no %s: publish would create it with %s" % (remote, main_branch, plural(len(ahead), "commit")))
+    elif not ahead and not behind:
+        print("%s is up to date with %s" % (main_branch, there))
+    else:
+        print("%s is %d ahead of %s, %d behind" % (main_branch, len(ahead), there, len(behind)))
+    if behind:
+        print("\n%s only on %s (publish would refuse):" % (plural(len(behind), "commit"), there))
+        list_commits(behind)
+    if not ahead:
+        return
+    color = "--color=" + ("always" if tty() else "never")
+    if detail is None:
+        print("\n%s to push:" % plural(len(ahead), "commit"))
+        list_commits(ahead)
+    elif detail == "show":
+        print()
+        page(run(["git", "log", color, "--patch", "--format=%n%C(yellow)%h%Creset %s%n%n%b",
+                  ref + ".." + main_branch if ref else main_branch, "--", *paths]).stdout)
+    else:
+        # Three dots: only what main adds, not what the remote has gained since.
+        revs = [ref + "..." + main_branch] if ref else [git("hash-object", "-t", "tree", "/dev/null"), main_branch]
+        print()
+        page(run(["git", "diff", color, "--stat" if detail == "--stat" else "--patch", *revs, "--", *paths]).stdout)
 
 
 SHOTS_HELP = """dvm shots              list the newest screenshots, then ask which to send
@@ -857,6 +943,7 @@ def commands():
         ("use", ("u",), use),
         ("land", ("l",), land),
         ("publish", ("push",), publish),
+        ("outgoing", ("out",), outgoing),
         ("reuse", ("r",), lambda args: reuse()),
         ("next", ("n",), lambda args: next_branch()),
         ("screenshots", ("ss", "shots"), shots),

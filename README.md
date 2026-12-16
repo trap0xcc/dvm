@@ -64,6 +64,7 @@ start of its name when only one command starts that way (`dvm sh` is
 | `dvm land` | Land the branch checked out here, to its VM |
 | `dvm land BRANCH` | `dvm use BRANCH`, then land it |
 | `dvm publish [REMOTE]` | Push `main` to `origin` (alias `push`) |
+| `dvm outgoing [REMOTE]` | What `publish` would push, and what it lacks (`out`) |
 | `dvm ss` | Copy recent screenshots to the VM |
 | `dvm allow` | Grant the network access the VM asked for |
 | `dvm disallow` | Remove access granted to the VM |
@@ -100,6 +101,18 @@ and refuses, changing nothing, when the remote's branch is not an ancestor of
 `main` is already there it says nothing to push; otherwise it lists the
 commits (the count, then up to 20, then `... and N more`) and pushes without
 asking.
+
+**Outgoing.** `dvm outgoing` (`dvm out`, or `dvm o`) shows what `dvm publish`
+would do, and writes nothing. It fetches `origin` (or the remote named),
+saying so, and prints one line: `main is 3 ahead of origin/main, 0 behind`,
+`main is up to date with origin/main`, or that the remote has no such branch
+and `publish` would create it. Then the commits `main` has that the remote
+lacks (the newest 20); and, when the remote has commits `main` lacks (someone
+else pushed, or history diverged), those under their own heading, with a note
+that `publish` would refuse. `--stat` shows the files of the push instead of
+the commits, `-p` (`--diff`) its changes as one diff, and `-s` (`--show`) each
+commit in full with its diff; `-- PATH...` limits them to those paths. A
+`devvm*` remote is refused, as for `publish`.
 
 **Network requests.** The VM asks for a host by adding a line
 `HOST<TAB>reason` to its request file (`/tmp/devvm-allow-requests`).

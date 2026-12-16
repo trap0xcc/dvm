@@ -286,7 +286,7 @@ class Land(Sandbox):
         self.assertIn("nothing checked out with dvm use yet", result.stderr)
 
 
-class Publish(Sandbox):
+class PublicRemote(Sandbox):
     def setUp(self):
         super().setUp()
         self.origin = os.path.join(self.tmp, "origin.git")
@@ -296,6 +296,8 @@ class Publish(Sandbox):
     def land_one(self, subject="landed: one thing"):
         return commit(self.host, subject)
 
+
+class Publish(PublicRemote):
     def test_publish_pushes_the_new_commits_then_has_nothing_to_push(self):
         self.land_one("landed: one")
         self.land_one("landed: two")
@@ -358,6 +360,124 @@ class Publish(Sandbox):
         result = self.dvm("publish")
         self.assertEqual(result.returncode, 1)
         self.assertIn("no remote named origin", result.stderr)
+
+
+class Outgoing(PublicRemote):
+    def refs(self):
+        return git(self.origin, "for-each-ref", "refs/heads")
+
+    def test_ahead_only(self):
+        commit(self.host, "alpha: one", name="a.txt")
+        commit(self.host, "beta: two", name="b.txt")
+        self.dvm("publish")
+        commit(self.host, "gamma: three", name="c.txt")
+        commit(self.host, "delta: four", name="d.txt")
+        before = self.refs()
+        result = self.dvm("outgoing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fetching origin", result.stdout)
+        self.assertIn("main is 2 ahead of origin/main, 0 behind", result.stdout)
+        self.assertIn("delta: four", result.stdout)
+        self.assertIn("gamma: three", result.stdout)
+        self.assertNotIn("beta: two", result.stdout)
+        self.assertNotIn("only on origin/main", result.stdout)
+        self.assertEqual(self.refs(), before)
+
+    def test_up_to_date(self):
+        self.dvm("publish")
+        for word in ("outgoing", "out", "o"):
+            result = self.dvm(word)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("main is up to date with origin/main", result.stdout)
+
+    def test_the_remote_has_no_branch(self):
+        self.land_one("landed: one")
+        result = self.dvm("out")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("origin has no main: publish would create it with 2 commits", result.stdout)
+        self.assertIn("landed: one", result.stdout)
+        self.assertEqual(self.refs(), "")
+        stat = self.dvm("out", "--stat").stdout
+        self.assertIn("landed.txt", stat)
+
+    def test_behind_and_diverged(self):
+        self.land_one("landed: one")
+        self.dvm("publish")
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", self.origin, other)
+        commit(other, "theirs: elsewhere", name="theirs.txt")
+        git(other, "push", "-q", "origin", "main")
+        result = self.dvm("out")
+        self.assertIn("main is 0 ahead of origin/main, 1 behind", result.stdout)
+        self.assertIn("1 commit only on origin/main (publish would refuse)", result.stdout)
+        self.assertIn("theirs: elsewhere", result.stdout)
+        self.land_one("landed: two")
+        result = self.dvm("out")
+        self.assertIn("main is 1 ahead of origin/main, 1 behind", result.stdout)
+        self.assertIn("landed: two", result.stdout)
+        self.assertIn("theirs: elsewhere", result.stdout)
+        self.assertEqual(self.dvm("publish").returncode, 1)
+
+    def test_the_lists_are_capped(self):
+        for i in range(25):
+            self.land_one("landed: %d" % i)
+        self.dvm("publish")
+        for i in range(23):
+            commit(self.host, "more: %d" % i, name="m.txt")
+        self.assertIn("... and 3 more", self.dvm("out").stdout)
+
+    def test_stat_diff_and_show(self):
+        self.dvm("publish")
+        commit(self.host, "alpha: one", name="a.txt", text="in a\n")
+        commit(self.host, "beta: two", name="b.txt", text="in b\n")
+        stat = self.dvm("out", "--stat").stdout
+        self.assertIn("a.txt", stat)
+        self.assertIn("b.txt", stat)
+        self.assertNotIn("alpha: one", stat.split("0 behind")[1])
+        diff = self.dvm("out", "-p").stdout
+        self.assertIn("+in a", diff)
+        self.assertIn("+in b", diff)
+        self.assertEqual(self.dvm("out", "--diff").stdout, diff)
+        shown = self.dvm("out", "-s").stdout
+        self.assertIn("alpha: one", shown)
+        self.assertIn("beta: two", shown)
+        self.assertIn("+in a", shown)
+        self.assertEqual(self.dvm("out", "--show").stdout, shown)
+
+    def test_a_path_limits_them(self):
+        self.dvm("publish")
+        commit(self.host, "alpha: one", name="a.txt", text="in a\n")
+        commit(self.host, "beta: two", name="b.txt", text="in b\n")
+        for flag in ("--stat", "-p", "-s"):
+            out = self.dvm("out", flag, "--", "a.txt").stdout
+            self.assertIn("a.txt", out)
+            self.assertNotIn("b.txt", out)
+        self.assertNotIn("+in b", self.dvm("out", "-p", "--", "a.txt").stdout)
+
+    def test_diff_of_diverged_shows_only_what_main_adds(self):
+        self.dvm("publish")
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", self.origin, other)
+        commit(other, "theirs: elsewhere", name="theirs.txt")
+        git(other, "push", "-q", "origin", "main")
+        commit(self.host, "alpha: one", name="a.txt")
+        out = self.dvm("out", "-p").stdout
+        self.assertIn("a.txt", out)
+        self.assertNotIn("theirs.txt", out.split("only on origin/main")[-1].split("diff --git")[1])
+
+    def test_another_remote_and_the_refusals(self):
+        other = os.path.join(self.tmp, "other.git")
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", other)
+        git(self.host, "remote", "add", "public", other)
+        self.assertIn("no main: publish would create", self.dvm("out", "public").stdout)
+        result = self.dvm("out", "devvm")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("VM remote", result.stderr)
+        self.assertEqual(self.dvm("out", "devvm-x").returncode, 1)
+        self.assertEqual(self.dvm("out", "--nope").returncode, 1)
+        self.assertEqual(self.dvm("out", "public", "origin").returncode, 1)
+        git(self.host, "remote", "remove", "origin")
+        self.assertIn("no remote named origin", self.dvm("out").stderr)
 
 
 class TwoVMs(Sandbox):
