@@ -60,6 +60,7 @@ start of its name when only one command starts that way (`dvm sh` is
 | `dvm next` | `dvm use` on the next branch to land |
 | `dvm reuse` | `dvm use` again, for the VM's newer copy |
 | `dvm land` | Land the branch checked out here |
+| `dvm land BRANCH` | `dvm use BRANCH`, then land it |
 | `dvm ss` | Copy recent screenshots to the VM |
 | `dvm allow` | Grant the network access the VM asked for |
 | `dvm disallow` | Remove access granted to the VM |

@@ -32,6 +32,8 @@
   dvm land, l          after reviewing, on rebase-target: rebase it onto main
                          (re-signing each commit), push it as the VM's rebase-target, and
                          move main up to it
+  dvm land, l BRANCH   dvm use BRANCH, then land it: for one you have already played. It lands
+                         that branch whatever is checked out here, without a pause to look
   dvm ss, screenshots [ARGS]
                        (also shots) pick recent screenshots and copy them to the VM (dvm shots -h)
   dvm allow            the network access the VM asked for: reads its request file over ssh,
@@ -417,7 +419,12 @@ def reuse():
     use([branch])
 
 
-def land():
+def land(args=()):
+    # With a branch (its name or number): dvm use it first, as `dvm use BRANCH` then `dvm land` would.
+    # `use` stops on a conflict, so a branch that does not rebase cleanly is not landed.
+    if args:
+        use(list(args))
+
     # On rebase-target, where dvm use put the branch.
     on = git("branch", "--show-current")
     if on != base:
@@ -675,7 +682,7 @@ def commands():
         ("show", ("s",), show),
         ("diff", ("d",), diff_branch),
         ("use", ("u",), use),
-        ("land", ("l",), lambda args: land()),
+        ("land", ("l",), land),
         ("reuse", ("r",), lambda args: reuse()),
         ("next", ("n",), lambda args: next_branch()),
         ("screenshots", ("ss", "shots"), shots),

@@ -249,6 +249,20 @@ class Land(Sandbox):
         self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
         self.assertTrue(head)
 
+    def test_land_with_a_branch_uses_it_first(self):
+        result = self.dvm("land", "10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        landed = git(self.host, "rev-parse", "HEAD")
+        self.assertEqual(git(self.vm, "rev-parse", "rebase-target"), landed)
+        self.assertEqual(git(self.host, "rev-parse", "main"), landed)
+        self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
+
+    def test_land_with_a_branch_that_does_not_exist_lands_nothing(self):
+        before = git(self.host, "rev-parse", "main")
+        result = self.dvm("land", "99")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(git(self.host, "rev-parse", "main"), before)
+
     def test_land_moves_the_branch_devvm_main_names(self):
         # A repository that still calls its branch master says so in DEVVM_MAIN.
         git(self.host, "branch", "-m", "main", "master")
