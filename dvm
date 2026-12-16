@@ -45,7 +45,8 @@
                          branch came from, and move main up to it; then push it to every
                          other VM remote too, without force: one whose rebase-target is not
                          behind what landed (or that cannot be reached) is skipped, with a
-                         line on stderr saying which and why
+                         line on stderr saying which and why; then it runs DEVVM_USE_CMD, if
+                         set, on what landed
   dvm land, l BRANCH   dvm use BRANCH, then land it: for one you have already played. It lands
                          that branch whatever is checked out here, without a pause to look
   dvm publish, push [REMOTE]
@@ -94,7 +95,7 @@ Settings, from the environment:
   DEVVM_REMOTE  the one VM remote to use     (default: every devvm and devvm-* remote)
   DEVVM_BASE    the branch merges go into    (default rebase-target)
   DEVVM_MAIN    your branch of what landed   (default main)
-  DEVVM_USE_CMD a command dvm use runs once the branch is here (default none), as a repo's
+  DEVVM_USE_CMD a command dvm use, reset and land run once the branch is in place (default none), as a repo's
                   .envrc sets it: export DEVVM_USE_CMD='make install'
   SHOTS_DIR     where the screenshots are    (default ~/Pictures/screenshots)
   SHOTS_DEST    where they go, as scp sees it (default: the VM, as DEVVM_SSH, then :/tmp/)
@@ -455,7 +456,17 @@ def diff_branch(args):
     page(run(["git", "diff", "--color=" + color, detail, "%s...%s" % (start, to), "--", *paths]).stdout)
 
 
-def use(args):
+# DEVVM_USE_CMD, if set: what dvm use, reset and land run once the branch is in place.
+def run_use_cmd():
+    command = os.environ.get("DEVVM_USE_CMD")
+    if command:
+        sys.stdout.flush()
+        result = subprocess.run(command, shell=True)
+        if result.returncode:
+            sys.exit(result.returncode)
+
+
+def use(args, then_run=True):
     if not args:
         die("usage: dvm use BRANCH")
 
@@ -486,12 +497,8 @@ def use(args):
     git("config", "dvm.branch", branch)
     git("config", "dvm.remote", remote)
     print(git("log", "-1", "--format=on %s: %%h %%s" % branch))
-    command = os.environ.get("DEVVM_USE_CMD")
-    if command:
-        sys.stdout.flush()
-        result = subprocess.run(command, shell=True)
-        if result.returncode:
-            sys.exit(result.returncode)
+    if then_run:
+        run_use_cmd()
 
 
 # Back from dvm use without landing: rebase-target is main again, and nothing is recorded to land.
@@ -506,12 +513,7 @@ def reset(args=()):
     for key in ("dvm.branch", "dvm.remote"):
         git_ok("config", "--unset", key)
     print(git("log", "-1", "--format=on %s: %%h %%s" % main_branch))
-    command = os.environ.get("DEVVM_USE_CMD")
-    if command:
-        sys.stdout.flush()
-        result = subprocess.run(command, shell=True)
-        if result.returncode:
-            sys.exit(result.returncode)
+    run_use_cmd()
 
 
 # dvm use on the lowest-numbered branch: the next to review and land. The same number on two
@@ -559,7 +561,7 @@ def land(args=()):
     # With a branch (its name or number): dvm use it first, as `dvm use BRANCH` then `dvm land` would.
     # `use` stops on a conflict, so a branch that does not rebase cleanly is not landed.
     if args:
-        use(list(args))
+        use(list(args), then_run=False)
 
     # On rebase-target, where dvm use put the branch.
     on = git("branch", "--show-current")
@@ -572,6 +574,8 @@ def land(args=()):
     run(["git", "push", target, "HEAD:" + base], capture=False)
     run(["git", "push", ".", "HEAD:" + main_branch], capture=False)
     push_others(target)
+    # What landed is what is installed: the signed commits, once (land BRANCH's use does not run it).
+    run_use_cmd()
 
 
 # After a landing: rebase-target to every other VM remote too (each VM's hook rebases its branches

@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 
 from helpers import Sandbox, commit, git
@@ -275,6 +276,23 @@ class Land(Sandbox):
         self.assertEqual(git(self.vm, "rev-parse", "rebase-target"), landed)
         self.assertEqual(git(self.host, "rev-parse", "main"), landed)
         self.assertEqual(git(self.host, "log", "-1", "--format=%s"), "notes: add a page")
+
+    def test_land_runs_the_use_command_once_on_what_landed(self):
+        ran = os.path.join(tempfile.mkdtemp(), "ran.txt")
+        self.addCleanup(shutil.rmtree, os.path.dirname(ran), True)
+        cmd = "git rev-parse HEAD >> " + ran
+        self.dvm("use", "10")
+        self.assertEqual(self.dvm("land", DEVVM_USE_CMD=cmd).returncode, 0)
+        with open(ran) as f:
+            self.assertEqual(f.read().split(), [git(self.host, "rev-parse", "HEAD")])
+
+    def test_land_with_a_branch_runs_the_use_command_once(self):
+        ran = os.path.join(tempfile.mkdtemp(), "ran.txt")
+        self.addCleanup(shutil.rmtree, os.path.dirname(ran), True)
+        result = self.dvm("land", "10", DEVVM_USE_CMD="git rev-parse HEAD >> " + ran)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(ran) as f:
+            self.assertEqual(f.read().split(), [git(self.host, "rev-parse", "HEAD")])
 
     def test_land_with_a_branch_that_does_not_exist_lands_nothing(self):
         before = git(self.host, "rev-parse", "main")

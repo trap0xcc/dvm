@@ -151,7 +151,8 @@ Read from the environment (a project's `.envrc` can set them):
 | `SHOTS_MAX` | `10` |
 
 `DEVVM_REMOTE`, when set, means exactly that one remote.
-`DEVVM_USE_CMD` runs after `dvm use`, for example
+`DEVVM_USE_CMD` runs after `dvm use`, `dvm reset` and `dvm land` (once, on what
+landed), for example
 `export DEVVM_USE_CMD='make install'`. A repository whose branch is still
 `master` sets `DEVVM_MAIN=master`.
 
